@@ -20,6 +20,8 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from check_support_diagnostics import support_audits, support_tests
+
 
 def run(command: list[str], cwd: Path | None = None) -> None:
     print("+", " ".join(command), flush=True)
@@ -43,6 +45,23 @@ def find_cxx() -> str | None:
         for candidate in fixed_candidates:
             if candidate.is_file():
                 return str(candidate)
+        # VS editions and custom installation paths are not necessarily on PATH.
+        # Use the same installed discovery tool as build_environment.ps1.
+        vswhere = (Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                   / "Microsoft Visual Studio/Installer/vswhere.exe")
+        if vswhere.is_file():
+            try:
+                result = subprocess.run(
+                    [str(vswhere), "-all", "-products", "*", "-utf8", "-find",
+                     "VC/Tools/Llvm/x64/bin/clang++.exe"],
+                    check=True, capture_output=True, encoding="utf-8", timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            for line in result.stdout.splitlines():
+                candidate = Path(line.strip())
+                if line.strip() and candidate.is_file():
+                    return str(candidate)
     return None
 
 
@@ -52,6 +71,8 @@ def compile_command(cxx: str, output: Path, sources: list[Path], include: Path) 
         if output.name == "vigem_child_transport"
         else []
     )
+    if output.name == "midi_output_windows":
+        extra_compile_args += ["-DHALLJOY_MIDI_OUTPUT_TEST"]
     if output.name == "instance_guard_windows":
         extra_compile_args += ["-DHALLJOY_INSTANCE_GUARD_TEST"]
     if output.name == "input_path_log_windows":
@@ -75,6 +96,8 @@ def compile_command(cxx: str, output: Path, sources: list[Path], include: Path) 
         *(["-ladvapi32", "-luser32"] if os.name == "nt" else []),
         *(["-lsetupapi", "-lcfgmgr32", "-lhid", "-lshell32", "-lole32", "-luuid"] if output.name in ("support_log_windows", "input_path_log_windows", "native_layout_devices_windows", "mad68_dual_trial_session", "mchose_mix87_session", "mchose_jet75_session", "alumix104_session", "corsair_vanguard_session") else []),
         *(["-lbcrypt"] if output.name == "mchose_mix87_session" else []),
+        *(["-lwinmm", "-lsynchronization"] if output.name == "midi_output_windows" else []),
+        *(["-lgdi32", "-lcomctl32"] if output.name == "ui_font_windows" else []),
         "-o",
         str(output),
     ]
@@ -193,6 +216,9 @@ def _build(command: list[str], output: Path) -> str:
 
 def compile_and_run_many(cxx: str, out: Path, tests: list[tuple[str, list[Path]]], include: Path) -> None:
     """Compile all tests in parallel, then run each binary sequentially."""
+    # Also covers standalone callers such as check_support_diagnostics.py.
+    from build_cpu_budget import apply_current
+    apply_current()
     jobs = [(name, compile_command(cxx, out / name, sources, include)) for name, sources in tests]
     failures = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, os.cpu_count() or 1)) as pool:
@@ -241,8 +267,15 @@ def main() -> int:
     parser.add_argument("--static-only", action="store_true", help="skip portable C++ compilation")
     parser.add_argument("--require-compiler", action="store_true", help="fail when g++/clang++ is unavailable")
     args = parser.parse_args()
-
     root = Path(__file__).resolve().parents[1]
+    # The independent-tree probe must run BEFORE this process owns the compiler
+    # slot. Running it as a child of that owner would wait on its own ancestor.
+    if os.name == "nt" and not os.environ.get("HALLJOY_BUILD_CPU_JOB"):
+        run([sys.executable, "-m", "unittest",
+             "tools.tests.test_build_cpu_budget.BuildCpuBudgetTests.test_independent_compiler_trees_wait_for_one_budget"], cwd=root)
+    from build_cpu_budget import apply_current
+    apply_current()
+
     project_root = root / "src" / "HallJoyProject"
     hall = project_root / "HallJoy"
     tests = project_root / "tests"
@@ -254,12 +287,14 @@ def main() -> int:
     run([sys.executable, str(root / "tools" / "generate_corsair_vanguard.py")])
     run([sys.executable, "-m", "unittest", "discover", "-s", str(root / "tools/tests"),
          "-p", "test_project_context.py"], cwd=root)
+    run([sys.executable, "-m", "unittest", "discover", "-s", str(root / "tools/tests"),
+         "-p", "test_build_cpu_budget.py"], cwd=root)
     run([sys.executable, str(root / "tools" / "test_block_keys_group.py")])
     run([sys.executable, str(root / "tools" / "research_reference_checks.py")])
     run([sys.executable, str(project_root / "tools" / "validate_addressed_protocol_backend.py")])
     run([sys.executable, str(root / "tools" / "build_sparklink_official_identities.py"), "--check"])
 
-    for script in sorted(tests.glob("*audit.py")):
+    for script in sorted(set(tests.glob("*audit.py")) | set(support_audits(root))):
         run([sys.executable, str(script)])
 
     if args.static_only:
@@ -279,6 +314,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="halljoy-native-tests-", dir=build_temp) as temp:
         out = Path(temp)
         fixed_tests: list[tuple[str, list[Path]]] = [
+            ("ui_language", [tests / "ui_language_test.cpp"]),
+            ("support_banner_session", [tests / "support_banner_session_test.cpp"]),
             ("diagnostic_rate_limit", [tests / "diagnostic_rate_limit_test.cpp"]),
             ("aula_mini60_native_model", [tests / "aula_mini60_native_model_test.cpp"]),
             ("attackshark_pro_diagnostic_model", [tests / "attackshark_pro_diagnostic_model_test.cpp"]),
@@ -290,6 +327,8 @@ def main() -> int:
             ("layout_editor_model", [tests / "layout_editor_model_test.cpp"]),
             ("layout_sort", [tests / "layout_sort_test.cpp"]),
             ("layout_identity", [tests / "layout_identity_test.cpp"]),
+            ("aula_f75_protocol", [tests / "aula_f75_protocol_test.cpp"]),
+            ("mchose_gt75_protocol", [tests / "mchose_gt75_protocol_test.cpp"]),
             ("remap_hint_motion", [tests / "remap_hint_motion_test.cpp"]),
             ("digital_keyboard_state", [tests / "digital_keyboard_state_test.cpp"]),
             ("input_privilege_warning", [tests / "input_privilege_warning_test.cpp"]),
@@ -434,6 +473,12 @@ def main() -> int:
                 tests / "extended_key_bindings_test.cpp",
                 hall / "bindings.cpp",
             ]),
+            ("hz94_admission", [tests / "hz94_admission_test.cpp", hall / "irok_nd75_protocol.cpp"]),
+            ("midi_setup", [tests / "midi_setup_test.cpp", hall / "bindings.cpp"]),
+            ("midi_engine", [tests / "midi_engine_test.cpp"]),
+            ("midi_touch", [tests / "midi_touch_test.cpp"]),
+            ("midi_observation", [tests / "midi_observation_test.cpp"]),
+            ("midi_observation_stream", [tests / "midi_observation_stream_test.cpp"]),
             ("axis_multikey_bindings", [
                 tests / "axis_multikey_bindings_test.cpp",
                 hall / "bindings.cpp",
@@ -471,9 +516,11 @@ def main() -> int:
             fixed_tests.append(("corsair_vanguard_session", [tests / "corsair_vanguard_session_test.cpp"]))
             from prepare_attackshark_discovery_test import prepare
             fixed_tests.append(("attackshark_discovery_windows", [prepare(out, hall, tests / "attackshark_discovery_windows_test.cpp")]))
-            fixed_tests.append(("native_analog_telemetry_collect", [tests / "native_analog_telemetry_collect_test.cpp"]))
             fixed_tests.append(("pause_hotkeys_windows", [tests / "pause_hotkeys_windows_test.cpp"]))
+            fixed_tests.append(("ui_font_windows", [tests / "ui_font_windows_test.cpp", hall / "win_util.cpp"]))
             fixed_tests.append(("hid_io_control", [tests / "hid_io_control_test.cpp"]))
+            fixed_tests.append(("binding_curves", [tests / "binding_curves_test.cpp", hall / "configured_xusb_builder.cpp", hall / "keychron_onboard_host_profile.cpp", hall / "bindings.cpp", hall / "key_settings.cpp", hall / "backend_curve.cpp", hall / "settings.cpp", hall / "curve_math.cpp"]))
+            fixed_tests.append(("button_threshold", [tests / "button_threshold_test.cpp", hall / "configured_xusb_builder.cpp", hall / "bindings.cpp", hall / "key_settings.cpp", hall / "backend_curve.cpp", hall / "settings.cpp", hall / "curve_math.cpp"]))
             fixed_tests.append(("keychron_onboard_host_profile", [tests / "keychron_onboard_host_profile_test.cpp", hall / "keychron_onboard_host_profile.cpp", hall / "bindings.cpp", hall / "key_settings.cpp", hall / "backend_curve.cpp", hall / "settings.cpp", hall / "curve_math.cpp"]))
             fixed_tests.append(("keychron_onboard_curve", [tests / "keychron_onboard_curve_test.cpp", hall / "key_settings.cpp", hall / "backend_curve.cpp", hall / "settings.cpp", hall / "curve_math.cpp"]))
             fixed_tests.append(("aula_mini60_log_windows", [
@@ -500,20 +547,7 @@ def main() -> int:
                 hall / "vigem_child_transport.cpp",
             ]))
             fixed_tests.append(("block_keys_hotkey_windows", [tests / "block_keys_hotkey_windows_test.cpp"]))
-            fixed_tests.append(("input_path_log_windows", [
-                tests / "support_log_windows_test.cpp", hall / "support_log.cpp"
-            ]))
-            fixed_tests.append(("mchose_mix87_session", [tests / "mchose_mix87_session_test.cpp"]))
-            fixed_tests.append(("mchose_jet75_session", [tests / "mchose_jet75_session_test.cpp"]))
-            fixed_tests.append(("mad68_dual_trial_session", [
-                tests / "mad68_dual_trial_session_test.cpp"
-            ]))
-            fixed_tests.append(("alumix104_session", [
-                tests / "alumix104_session_test.cpp", hall / "addressed_poll_scheduler.cpp"
-            ]))
-            fixed_tests.append(("support_log_windows", [
-                tests / "support_log_windows_test.cpp", hall / "support_log.cpp"
-            ]))
+            fixed_tests.extend(support_tests(hall, tests))
             # The bridge implementation includes <windows.h>: not portable.
             fixed_tests.append(("engine_runtime_ui_bridge", [tests / "engine_runtime_ui_bridge_test.cpp"]))
             fixed_tests.append(("engine_runtime_notification_windows", [
@@ -525,6 +559,8 @@ def main() -> int:
             fixed_tests.append(("instance_guard_windows", [
                 tests / "instance_guard_windows_test.cpp", hall / "instance_guard.cpp"
             ]))
+            fixed_tests.append(("midi_output_windows", [tests / "midi_output_windows_test.cpp", hall / "midi_output.cpp"]))
+            fixed_tests.append(("midi_observation_host_windows", [tests / "midi_observation_host_windows_test.cpp"]))
             fixed_tests.append(("profile_loader_windows", [
                 tests / "profile_loader_windows_test.cpp", hall / "profile_ini.cpp", hall / "bindings.cpp"
             ]))
@@ -547,6 +583,8 @@ def main() -> int:
             all_tests.append((test.stem, [test, protocol_source]))
         compile_and_run_many(cxx, out, all_tests, hall)
 
+    if os.name == "nt":
+        print("SUPPORT_DIAGNOSTICS_RELEASE_GATE=PASS source=native")
     print("native backend checks: all static and portable C++ tests passed")
     return 0
 
@@ -555,6 +593,7 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except subprocess.CalledProcessError as exc:
+        print(f"TEST/BUILD FAILED exit={exc.returncode} (0x{exc.returncode & 0xffffffff:08X}): {exc.cmd}", file=sys.stderr, flush=True)
         raise SystemExit(exc.returncode)
     except subprocess.TimeoutExpired as exc:
         raise SystemExit(f"TEST/BUILD TIMEOUT (not a pass): {exc.cmd}")

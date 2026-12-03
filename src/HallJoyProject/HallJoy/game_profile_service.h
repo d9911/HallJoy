@@ -1,4 +1,5 @@
 #pragma once
+#include "ui_language.h"
 #include <windows.h>
 #include <filesystem>
 #include <functional>
@@ -169,20 +170,22 @@ inline void Applied(Reason reason) {
         PostMessageW(mainWindow, requestSave, 0, 0);
     }
     if (session.catalog.notify && reason != Reason::User) {
-        lastNotice = L"HallJoy profile: " + GlobalProfiles_GetActiveName();
+        lastNotice = UiCompose(L"HallJoy profile: {0}", {GlobalProfiles_GetActiveName()});
         notice::Show(lastNotice);
     }
     Changed(true);
 }
 
+inline Focus CurrentFocus();
 inline bool Switch(const std::wstring& name, Reason reason) {
     if (name.empty()) return false;
     const bool byUser = reason != Reason::Automatic;
     if (Same(name, GlobalProfiles_GetActiveName())) {
-        if (byUser && !session.manual) { session.manual = true; Changed(false); }
+        if (byUser) { session.manual=true;policy.ManualSelection(CurrentFocus());Changed(false); }
         return true;
     }
     if (!session.Activate(name, byUser)) { Changed(false); return false; }
+    if(byUser)policy.ManualSelection(CurrentFocus());
     Applied(reason);
     return true;
 }
@@ -224,15 +227,21 @@ inline void LearnIconPath(const Focus& f) {
     if (session.Store(std::move(next))) Changed(false);
 }
 
+// Shared event policy entry: also used by the isolated production UI test.
+inline std::wstring TargetForFocus(const Focus& focus) {
+    if(session.manual && policy.ResumeAfterManual(session.catalog,focus))session.manual=false;
+    return policy.OnFocus(session.catalog,focus,session.manual);
+}
 inline void EvaluateFocus() {
     const Focus f = CurrentFocus();
     LearnIconPath(f);
     const bool recentChanged = Remember(f);
-    const auto target = policy.OnFocus(session.catalog, f, session.manual);
+    const bool heldBefore=session.manual;
+    const auto target = TargetForFocus(f);
     TrackGame();
     if (!target.empty()) Switch(target, Reason::Automatic);
     // The Profiles tab suggests recently focused programs: show new ones.
-    if (recentChanged) Changed(false);
+    if (recentChanged || heldBefore!=session.manual) Changed(false);
 }
 
 inline LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -257,7 +266,7 @@ inline LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // activated (refusing it could lock the user out of Default and of fixing the
 // profile); the onboard controller stays off until the bindings fit, and this
 // notice says why.
-inline std::wstring OnboardNotice(const std::wstring& name) {
+inline UiMessage OnboardNotice(const std::wstring& name) {
     if (!KeychronOnboard_OwnsOutput()) return {};
     const auto path = GlobalProfiles_GetSettingsPath(name);
     if (!GetPrivateProfileIntW(L"Main", L"VirtualGamepadsEnabled", 1, path.c_str())) return {};
@@ -265,8 +274,6 @@ inline std::wstring OnboardNotice(const std::wstring& name) {
         GetPrivateProfileIntW(L"Main", L"MouseToStickEnabled", 0, path.c_str()) == 0;
     BindingsSnapshot bindings;
     if (!Profile_PrepareIni(GlobalProfiles_GetBindingsPath(name).c_str(), bindings)) return {};
-    // The K4 onboard mapping holds one key per axis direction: several keys on
-    // one direction cannot be represented, so the controller stays off.
     // Several keys on one stick direction need K4 firmware r9 (HJP2).
     bool multiKey = false;
     for (const auto& axis : bindings.axes[0]) {
@@ -275,16 +282,21 @@ inline std::wstring OnboardNotice(const std::wstring& name) {
             multiKey |= k > 0 && (axis.minusHids[k] != 0 || axis.plusHids[k] != 0);
         }
     }
-    for (auto hid : bindings.triggers[0]) supported &= k4_onboard::SlotForHid(hid) >= 0;
+    for (const auto& keys : bindings.triggers[0]) {
+        if (keys[1])
+            return UiMessage(L"Profile activated. K4 HE onboard mode needs one key per trigger; "
+                   L"remove the additional trigger bindings to turn on the controller.");
+        supported &= k4_onboard::SlotForHid(keys[0]) >= 0;
+    }
     for (const auto& button : bindings.buttons[0])
         for (unsigned hid = 1; hid < keycode::kCount; ++hid)
             if (button[hid / 64] & (uint64_t{ 1 } << (hid % 64))) supported &= k4_onboard::SlotForHid(static_cast<uint16_t>(hid)) >= 0;
     if (multiKey && k4_onboard::K4FirmwareMultiKey().load() != 1)
-        return L"Profile activated. This K4 firmware has one key per stick direction. Several keys on one stick "
-               L"direction need K4 firmware r9; the controller stays off until the keyboard is updated.";
+        return UiMessage(L"Profile activated. This K4 firmware has one key per stick direction. Several keys on one stick "
+               L"direction need K4 firmware r9; the controller stays off until the keyboard is updated.");
     if (supported) return {};
-    return L"Profile activated. In K4 HE onboard mode the controller stays off until this profile uses "
-           L"one gamepad, only K4 keys and no mouse-to-stick; change those bindings to turn it on.";
+    return UiMessage(L"Profile activated. In K4 HE onboard mode the controller stays off until this profile uses "
+           L"one gamepad, only K4 keys and no mouse-to-stick; change those bindings to turn it on.");
 }
 
 // --- Public API (UI thread) --------------------------------------------------
@@ -300,7 +312,7 @@ inline void Start(HWND main) {
     PublishShortcuts();
     ArmHooks();
     if (!focusHook && session.error.empty())
-        session.error = L"Foreground window tracking is unavailable. Manual profile selection still works.";
+        session.error = UiMessage(L"Foreground window tracking is unavailable. Manual profile selection still works.");
     PostMessageW(window, MsgFocus, 0, 0);
 }
 inline void Stop() {
@@ -318,7 +330,7 @@ inline void Stop() {
 inline bool Automatic() { return session.catalog.automatic; }
 inline bool Manual() { return session.manual; }
 
-// The user picked a profile in the window: manual until "Return to automatic".
+// Keep the chosen profile for editing; Auto resumes when an assigned game gains focus.
 inline bool UserActivate(const std::wstring& name) { return Switch(name, Reason::User); }
 
 inline void ReturnToAutomatic(Reason reason = Reason::User) {
@@ -327,7 +339,7 @@ inline void ReturnToAutomatic(Reason reason = Reason::User) {
     TrackGame();
     if (target.empty() || !Switch(target, reason)) {
         if (reason != Reason::User && session.catalog.notify) {
-            lastNotice = L"HallJoy profiles: automatic";
+            lastNotice = UiText(L"HallJoy profiles: automatic");
             notice::Show(lastNotice);
         }
         Changed(false);

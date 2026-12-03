@@ -1,19 +1,19 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include "midi_profile.h"
 
 // NOTE: We support "many keys per GAMEPAD BUTTON" for the complete HallJoy
 // key-code space, including Soup/UAP extended Fn/OEM codes.
-// Axes support several keys per direction (2026-10-09): the virtual stick takes
-// the most pressed key on each side, so per-key curves can split one direction
-// into ranges (for example 0-50% and 50-100%). Triggers remain single-HID.
+// Stick directions and triggers support several keys. Each takes the
+// greatest value after applying the individual binding curves.
 
 enum class Axis
 {
     LX, LY, RX, RY
 };
 
-// Maximum keys per axis direction. Keys in one direction are unique and kept
+// Maximum keys per stick direction or trigger. Keys are unique and kept
 // compact from index 0; 0 means empty.
 constexpr int BINDINGS_MAX_AXIS_KEYS = 8;
 using AxisKeys = std::array<std::uint16_t, BINDINGS_MAX_AXIS_KEYS>;
@@ -68,8 +68,13 @@ void Bindings_RemoveAxisPlusForPad(int padIndex, Axis a, std::uint16_t hid);
 void Bindings_RemoveAxisKeyForPad(int padIndex, Axis a, std::uint16_t hid);
 AxisBinding Bindings_GetAxisForPad(int padIndex, Axis a);
 
+// Set replaces all keys (0 clears), Add appends, Remove unbinds just one key.
 void Bindings_SetTriggerForPad(int padIndex, Trigger t, uint16_t hid);
-uint16_t Bindings_GetTriggerForPad(int padIndex, Trigger t);
+bool Bindings_AddTriggerForPad(int padIndex, Trigger t, uint16_t hid);
+void Bindings_RemoveTriggerKeyForPad(int padIndex, Trigger t, uint16_t hid);
+bool Bindings_TriggerHasHidForPad(int padIndex, Trigger t, uint16_t hid);
+AxisKeys Bindings_GetTriggerKeysForPad(int padIndex, Trigger t);
+uint16_t Bindings_GetTriggerForPad(int padIndex, Trigger t); // first key or 0
 
 void Bindings_AddButtonHidForPad(int padIndex, GameButton b, uint16_t hid);
 void Bindings_RemoveButtonHidForPad(int padIndex, GameButton b, uint16_t hid);
@@ -94,7 +99,7 @@ void Bindings_SetAxisMinus(Axis a, std::uint16_t hid);
 void Bindings_SetAxisPlus(Axis a, std::uint16_t hid);
 AxisBinding Bindings_GetAxis(Axis a);
 
-// ---- Triggers (unchanged: 1 key per trigger) ----
+// ---- Triggers (pad 0 shortcuts for set and first key) ----
 void Bindings_SetTrigger(Trigger t, uint16_t hid);
 uint16_t Bindings_GetTrigger(Trigger t);
 
@@ -126,16 +131,18 @@ uint16_t Bindings_GetButton(GameButton b);
 // across ALL virtual gamepads.
 void Bindings_ClearHid(uint16_t hid);
 
-// Returns true if HID is used by any gamepad binding (axis/trigger/button).
-// across ALL virtual gamepads.
+// Checks axis, trigger and button bindings across all virtual gamepads.
+bool Bindings_IsGamepadHidBound(uint16_t hid);
+// Also includes active MIDI assignments for analog acquisition and shortcuts.
 bool Bindings_IsHidBound(uint16_t hid);
 
 
 // Complete prepared profile value; publication is guarded by profile_runtime_gate.
 #include "analog_key_codes.h"
 struct BindingsSnapshot {
+    std::shared_ptr<const halljoy::midi::Profile> midi = halljoy::midi::defaults;
     std::array<std::array<AxisBinding, 4>, BINDINGS_MAX_GAMEPADS> axes{};
-    std::array<std::array<uint16_t, 2>, BINDINGS_MAX_GAMEPADS> triggers{};
+    std::array<std::array<AxisKeys, 2>, BINDINGS_MAX_GAMEPADS> triggers{};
     std::array<std::array<std::array<uint64_t, halljoy::keycode::kMaskChunkCount>, 15>,
         BINDINGS_MAX_GAMEPADS> buttons{};
 };

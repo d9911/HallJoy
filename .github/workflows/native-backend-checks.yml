@@ -16,11 +16,23 @@ jobs:
           python-version: '3.12'
       - name: Publication input policy
         run: python tools/check_publication_inputs.py
+      - name: Portable helpers and optional installer contract
+        shell: powershell
+        run: |
+          python -m unittest discover -s tools/tests -p test_compiler_discovery.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python src/HallJoyProject/tests/optional_installer_static_audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\test_portable_helpers.ps1
+          .\tools\test_build_environment.ps1
+          .\tools\test_full_build_environment.ps1
       - name: Static audits and native tests
         # LLVM clang uses the MSVC runtime: no MinGW libstdc++ DLL mix-up from PATH.
         env:
           CXX: C:/Program Files/LLVM/bin/clang++.exe
         run: python tools/run_native_backend_checks.py --require-compiler
+      - name: Require complete localization inventory
+        run: python src/HallJoyProject/tests/ui_localization_coverage_static_audit.py --require-complete
 
   windows-release:
     # Local release checks are mandatory; hosted Windows builds are opt-in.

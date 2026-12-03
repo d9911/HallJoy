@@ -1,4 +1,5 @@
 #include "rongyuan_stream_protocol.h"
+#include "generated/layout_pipeline/identities.h"
 #include "rongyuan_identity_budget.h"
 #include "rongyuan_press_timing.h"
 #include "rongyuan_stream_reconcile.h"
@@ -44,6 +45,16 @@ int main() {
   assert(Find(alias.board,alias.vid,alias.pid)==Find(alias.canonicalBoard,alias.canonicalVid,alias.canonicalPid));
   assert(Find(alias.board,alias.vid,alias.pid) && !Find(alias.board,alias.vid^1,alias.pid));
  }
+ // The legacy F68 uses the same exact geometry as its canonical board profile.
+ const auto* f68=Find(2634,0x3151,0x5029);
+ assert(f68 && f68==Find(2634,0x3151,0x5030));
+ const auto f68Token=layout_identity::Token("rongyuan-stream",f68->product);
+ assert(f68Token && std::wstring_view(layout_identity::Match(f68Token))==L"FREEWOLF F68 ANSI");
+ assert(!keyboard_support::NativeNotice(22,f68Token,true,0x5029) &&
+        !keyboard_support::NativeNotice(22,f68Token,true,0x5030));
+ assert(keyboard_support::NativeNotice(22,f68Token,true,0x502f)==keyboard_support::RongYuanStream);
+ assert(!Find(2594,0x3151,0x5029));
+ assert(!layout_identity::Token("rongyuan-stream","RY1B-2594"));
  // FUN60 Pro board 2304 (3151:502D) uses the 2600 profile: all 61 keys,
  // including [ ' \ in slots 68/69/80 (official matrix identical to 2600).
  const Model* fun60=Find(2304,0x3151,0x502d);
@@ -121,7 +132,20 @@ int main() {
   publication.Clear();assert(!publication.Read(4,60103,~std::uint64_t{0}).fresh);
   ++revisions;
  }
- assert(revisions==260);
+ assert(revisions==269);
+ const auto* fun87=Find(4088,0x38ee,1);
+ assert(fun87 && !Find(4088,0x3151,0x5030));
+ assert(ModelKey(*fun87,fun87->matrix.data()+78*4)==halljoy::keycode::kOem1);
+ const auto* fun60Max=Find(2306,0x3151,0x5030);
+ assert(fun60Max && fun60Max!=Find(2307,0x3151,0x5030));
+ assert(!Find(2306,0x3151,0x5029) && !Find(2306,0x3151,0x502b));
+ assert(Decode(fun60Max->matrix.data()+65*4)==230 && Decode(fun60Max->matrix.data()+83*4)==228);
+ assert(Candidate(0x38ee,1));
+ for(unsigned board:{3779u,3951u,3964u,4060u}) {
+  assert(Find(board,0x38ee,1) && !Find(board,0x38ee,0x40));
+ }
+ for(unsigned foreign:{3785u,3800u,3853u,4134u})
+  assert(!Find(foreign,0x38ee,1));
  physical_analog::Publication aliases;assert(aliases.Bind(1,26)&&aliases.Bind(2,26));
  aliases.Publish(1,500,100);aliases.Publish(2,700,101);aliases.Publish(2,0,102);
  assert(aliases.Read(26,60000,~std::uint64_t{0}).milli==500);

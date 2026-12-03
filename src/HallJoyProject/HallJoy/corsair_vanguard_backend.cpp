@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -357,15 +358,15 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
         out->activeKeys=g_values.Active(now);
     }
     wcscpy_s(out->deviceName,L"CORSAIR VANGUARD PRO 96");
-    swprintf_s(out->status,L"VANGUARD PRO 96: %ls; stage=%u; see HallJoy.log",
-        out->connected?L"stock analog; 0.1 mm steps":out->accessBusy?L"close the other keyboard app":
-        out->present?L"checking firmware/layout/calibration":L"not present",static_cast<unsigned>(g_stage.load()));
+    swprintf_s(out->status,UiText(L"VANGUARD PRO 96: %ls; stage=%u; see HallJoy.log"),
+        out->connected?UiText(L"stock analog; 0.1 mm steps"):out->accessBusy?UiText(L"close the other keyboard app"):
+        out->present?UiText(L"checking firmware/layout/calibration"):UiText(L"not present"),static_cast<unsigned>(g_stage.load()));
 }
 }
 const NativeAnalogBackendDescriptor& CorsairVanguard_GetNativeBackendDescriptor() {
     static const NativeAnalogBackendDescriptor descriptor{kNativeAnalogBackendAbiVersion,sizeof(NativeAnalogBackendDescriptor),
         "corsair_vanguard",L"CORSAIR VANGUARD PRO 96 (experimental stock analog)",NativeAnalogProtocol::CorsairVanguard,
         NativeAnalogStartPhase::AfterRealtime,NativeAnalogBackendFlag_PolledTransport|NativeAnalogBackendFlag_ReadOnlyProbe,
-        nullptr,&Start,&Stop,&Notify,&Present,&Connected,&Owns,&Get,&Telemetry};
+        nullptr,&Start,&Stop,&Notify,&Present,&Connected,&Owns,&Get,&Telemetry, nullptr, +[](halljoy::observation::Sink sink) { g_values.Observations(sink); }};
     return descriptor;
 }

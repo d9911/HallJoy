@@ -145,3 +145,161 @@ Backup and readback artifacts:
 - .local/rongyuan-batch2-sheet-native.packed.json (Main!A1:C1130)
 - .local/rongyuan-batch2-sheet-yellow.json
 - .local/rongyuan-batch2-test.exe
+
+
+## 2026-11-09 — HATOR Skyfall 80 MAG Ultima 8K Wireless
+
+Tester log HallJoy (42).log at 11:27:02Z shows receiver 379A:1804 on
+interfaces 00, 01 and 02, without wired 379A:1803. All 15 snapshots
+have zero sources. No receiver probe ran in that build.
+
+Official SyncHUB Web matches 1804 on FFFF:0002 MI_02 and defines
+F7 status, F6 0A route selection, FC notice and checksummed 8F board
+identity. The model data selects ANSI for boards 2800/2857/3627/3628
+and ISO for 2858/3629. The new boards reuse the same respective matrix
+and geometry. Existing HallJoy profiles cover only the older wired
+boards. No HATOR layout is currently shipped.
+
+The firmware API returned v502_oledv102 for 3627–3629. The local
+replay executes each pinned E5 FE branch up to the 64-byte copy call
+and models that copy from the observed source and destination. All
+four pages track independent changes and a release to zero, with no
+observed writes to the analog table before the copy. On board 3628,
+1B sets a RAM mode and the report builder emits 05 1B lo hi slot.
+These findings cover the keyboard code. RF delivery, stream cadence
+and held/released channels through receiver 1804 remain unverified.
+The package contains no separate receiver firmware. No test EXE was
+issued. Artifacts and replay are in
+.local/research/hator80-mchosegt-20261109/.
+
+## 2026-11-09 — HTK3880 receiver tester integration
+
+The ordinary backend tries 379A:1804 on SyncHUB's exact MI_02,
+FFFF:0002, ID0/64-byte feature collection. F7/F6/FC are raw transport
+controls. Keyboard commands use the SyncHUB Bit7 checksum (payload
+index 7 is Windows report index 8). The receiver request is zero-padded,
+including E5, and a reflected request is rejected. Keydous framing and
+transport selection are preserved. 8F must prove an exact HTK3880 board
+before analog reads or 1B. Other HATOR retail models are excluded.
+
+Wired 379A:1803 profiles add 3627/3628 (2857 matrix) and 3629 (2858
+matrix), byte-equal in SyncHUB. Both compiled presets follow the driver
+coordinates. ISO factory slot 80/HID 49 has no corresponding physical
+key in the official ISO geometry. The non-analog volume encoder does
+not appear as an analog key. RF uses the immutable factory mapping to
+avoid making optional profile reads a prerequisite for depth. USB keeps
+the established assignment path. No configuration writes or calibration
+are used.
+
+The RF route seeds four genuine E5 FE pages, then attempts 1B on an
+exactly paired input collection. E5 continues without an added rate
+cap and reconciles releases. RX deltas supersede earlier in-flight
+table requests for the same channel. 1B is disabled on normal teardown
+when the receiver responds. Startup and transfer diagnostics include
+the exact collection caps, remote board, F7 readiness, command, page,
+first valid frame, report count, timing, motion and release aggregates.
+RTT, RF packet delivery, depth/typing behavior and RF detach cleanup
+need hardware validation. An input collection missing from the dongle
+leaves the depth table path available. No receiver image was found in
+the examined stock packages; USB receiver behavior is pinned to the
+official host driver and simulated receiver tests.
+The SyncHUB standalone dongle updater table also omits PID 1804.
+The web HID filter separately identifies 1804 as its 8K receiver;
+that field describes the receiver capability, not analog delivery rate.
+
+Live Main!A362:C362 readback: HATOR Skyfall 80 MAG Ultima 8K Wireless,
+Implemented; awaiting hardware testing, strict validation and existing
+yellow base/effective B:C colors. No Sheet change for HATOR.
+
+Installed ordinary HallJoy.exe 1.6.15.0, 11,593,728 bytes, SHA-256
+4ec25f22e53df6db65a755c48693feab58001e5cfe08cf06bd98cc491da88a96.
+The exact candidate passed six HATOR positive and seven negative cases.
+Compiled ANSI/ISO catalogs contain 82/83 keys. Dedicated RongYuan
+stream/receiver tests, ordinary Release diagnostics, profile/layout,
+startup recovery and exact image gates passed. The wider native suite
+stopped at window_placement and process_generation_supervisor Win32
+assertions. No device was attached for these tests.
+
+## 2026-11-29 HATOR Skyfall 65 MAG Ultima 8K Wireless intake
+
+HallJoy 1.6.16.0 report 2026-11-29 10:39:56 UTC, 44935 bytes, SHA-256
+`3321858007da11d7580474e82779ef4e10e78fc3f64ec8660140ddec8f6f7d76`.
+The keyboard presents `379A:1809` with USB product string
+`HATOR SKYFALL 65 MAG WL` on interfaces 00, 01 and 02. The report contains
+neither `379A:1803` nor `379A:1804`. After successful engine startup, UAP
+is ready and no analog source connects. The RongYuan worker is running
+but the device never passes its VID/PID candidate gate, so the log has
+no remote/PCB identity or depth samples.
+
+The audited wired Skyfall 65 profiles are `379A:1803` boards 2876, 2919,
+and 2920. The receiver path for `379A:1804` is scoped to qualified
+Skyfall 80 boards. HATOR lists `1809` for SyncHUB access, without
+listing a mode or PCB for that PID. The Sharkfin upstream registry also
+lists `1809` for an HTK3880UA 80-series board. A PID-only profile or
+layout choice would be ambiguous. A direct USB-C log with the 2.4 GHz
+dongle unplugged can separate a new wired VID/PID from a receiver.
+The tester's ANSI/ISO variant and exact board identity remain open.
+
+- [HATOR SyncHUB device identifiers](https://hator.crunch.help/en/software-info/synchub-linux-systems)
+- [HATOR Skyfall 65 product and connection modes](https://hator.com/collections/magnetic-keyboards/products/skyfall-65-mag-ultima-8k-wireless)
+- [Sharkfin upstream board registry](https://github.com/dniminenn/sharkfin/blob/master/docs/BOARDS.md)
+
+### Wired 379A:1809 follow-up, 2026-11-29
+
+The tester confirmed a USB cable. The [official SyncHUB](https://hator.io/)
+bundle `index.0d93216d.js` identifies `379A:1809` as a keyboard on interface
+02, usage `FFFF:0002`. Its dongle entry uses `379A:1804`. The earlier
+`1803` value was the nominal catalog PID for these boards. The USB device
+descriptors in the downloaded stock images identify themselves as `1809`.
+
+| Board | Official keyboard image | SyncHUB layout | SHA-256 of keyboard firmware |
+| --- | --- | --- | --- |
+| 2876 | 5.19 | Common67_K2506 (ANSI) | `888872ead104eab5340b6fea9c275929a6dfc5b685971b7b3e3440a22b850b07` |
+| 2919 | 5.15 | Common67_K2506 (ANSI) | `872d9e167d5ad0e741cfff0d5ebe2f1511ddc3739c3429066f765ef70d2a93f6` |
+| 2920 | 5.18 | Common68_K2506_UK (ISO) | `b36d93d3f669e203e677a611bbd7821c288e5a48c63bddda970c556cf6e9c4c4` |
+
+The images came from `POST https://firmware.hator.io/api/v2/get_fw_version` by
+`dev_id`. Offline Thumb replay checked the `E5 FE` depth-page handler,
+the `1B` flag store, and report ID 5 formatting for nonzero depth and release.
+USB timing and live analog range still need hardware testing. The public
+firmware endpoint returned HTTP 500 for newer catalog boards 3605–3607.
+
+HallJoy pairs the exact control collection with the same device's 32-byte
+report-ID-5 collection. It verifies the board with `8F` before changing
+the stream flag, uses the HATOR checksum, and restores the flag on pause or
+exit. If profile assignments are unavailable it uses that board's factory
+matrix. The official ANSI and ISO presets resolve by the verified board
+identity. This remains Experimental over USB.
+
+Firmware startup replay recovered the full USB and HID descriptors from the
+initialized RAM image. The travel collection carries report ID 5 and 31 data
+bytes. The exact Feature dispatcher answered `8F` with the board and USB
+firmware version for all three images. It returned no metadata for `80` or
+`E6` on the reviewed path, so HallJoy uses the version fallback shared by
+SyncHUB (0.005 mm per unit for these 5.xx images). The control collection carries a 64-byte feature payload plus the
+Windows HID report ID byte. Replay locally with
+`python tools/replay_hator65_wired.py` and the three pinned keyboard images
+under `.local/research/hator65-1809-20261129/`.
+
+Live Sheet `Main!A361:C361` remains `Implemented; awaiting hardware testing`.
+The base and effective colors are yellow and the status dropdown is strict.
+
+### Hardware report on board 2920, 2026-11-29
+
+Tester report UTC 12:08:52 (SHA-256
+`3b8ef63b1685f9280a24995d7862dfdf646395418651a39c9cb04fbf27917a15`)
+confirmed `379A:1809`, board 2920, stock 5.18, 0.005 mm per unit, and 67
+mapped keys. In the same session, the earlier UTC 11:58:37 snapshot preceded
+the first observed travel report. The later snapshot recorded 50,635 native
+updates with zero native failures, four keys held simultaneously, and release
+events. HallJoy generated XUSB reports that reached both limits of LX and LY,
+both trigger maxima, button presses and neutral. Windows enumerated the Xbox 360
+controller at `045E:028E`, and the tester reported that Steam recognized it.
+
+The web tester did not detect a controller according to the tester. Its browser
+and site are unknown. The trace captures HallJoy's generated report before
+transport to the virtual controller, so receipt of changing reports in Windows
+or a game remains to be confirmed. The Windows controller properties test
+(`joy.cpl`) can check that directly. For the website, activate its tab and
+press a bound gamepad button to satisfy the
+[Gamepad API gesture requirement](https://www.w3.org/TR/gamepad/#dom-navigator-getgamepads).

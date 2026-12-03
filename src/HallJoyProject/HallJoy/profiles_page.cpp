@@ -1,3 +1,4 @@
+#include "ui_language_win32.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -24,6 +25,12 @@
 #include "app.h"
 #include "keyboard_scan_hid.h"
 #include "ui_popup_menu.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_profile_strip.h"
+#endif
+#if defined(HALLJOY_RUST_MAPPING) || defined(HALLJOY_ANALOG_SIMULATOR)
+#include "test_thread_desktop.h"
+#endif
 
 #pragma comment(lib, "Comdlg32.lib")
 #pragma comment(lib, "Shell32.lib")
@@ -99,8 +106,8 @@ std::vector<std::size_t> RulesOf(const std::wstring& profile) {
 }
 
 std::wstring ModeText() {
-    if (!svc::Automatic()) return L"Automatic switching is off";
-    return svc::Manual() ? L"Manual: chosen by you" : L"Automatic: follows the game in focus";
+    if (!svc::Automatic()) return UiText(L"Automatic switching is off");
+    return svc::Manual() ? UiText(L"Automatic: editing this profile until a game gains focus") : UiText(L"Automatic: follows the game in focus");
 }
 
 HICON IconFor(Page* st, const std::wstring& exe) {
@@ -124,7 +131,7 @@ void AddHit(Page* st, int id, const RECT& rc, bool enabled = true) { st->hits.pu
 
 SIZE TextSize(HWND h, const std::wstring& text) {
     HDC dc = GetDC(h);
-    HGDIOBJ old = SelectObject(dc, GetStockObject(SYSTEM_FONT));
+    HGDIOBJ old = SelectObject(dc, UiLocaleFont(static_cast<HFONT>(GetStockObject(SYSTEM_FONT)), WinUtil_GetDpiForWindowCompat(h)));
     RECT r{ 0, 0, 0, 0 };
     DrawTextW(dc, text.c_str(), -1, &r, DT_CALCRECT | DT_SINGLELINE);
     SelectObject(dc, old);
@@ -135,12 +142,17 @@ SIZE TextSize(HWND h, const std::wstring& text) {
 void Layout(HWND h, Page* st) {
     RECT client{}; GetClientRect(h, &client);
     const int m = S(h, 16), gap = S(h, 8);
-    const int width = std::max<int>(S(h, 360), client.right - S(h, 14));
+    const int width = std::max<int>(S(h, 360), CustomPageSurface_GetScrollTrackRect(h).left - S(h, 8) + m);
     const bool twoCol = width >= S(h, 640);
     const int leftW = twoCol ? std::clamp(width * 32 / 100, S(h, 200), S(h, 280)) : width - 2 * m;
     const int xL = m, xR = twoCol ? m + leftW + S(h, 28) : m;
     const int rightW = std::max(S(h, 240), (twoCol ? width - xR : width - m) - m);
     const int rightEnd = xR + rightW;
+    const int clearW = std::max(S(h,80), static_cast<int>(TextSize(h, UiText(L"Clear")).cx)+S(h,24));
+    auto shortcutButtons = [&](int left, int y, RECT& button, RECT& clear) {
+        clear = RECT{rightEnd-clearW,y,rightEnd,y+S(h,30)};
+        button = RECT{left,y,std::max(left+S(h,40), static_cast<int>(clear.left)-gap),y+S(h,30)};
+    };
     st->hits.clear(); st->cards.clear(); st->rows.clear(); st->chips.clear();
     GlobalProfiles_List(st->names);
     if (st->selected.empty() || !prof::Exists(st->selected)) st->selected = GlobalProfiles_GetActiveName();
@@ -161,7 +173,7 @@ void Layout(HWND h, Page* st) {
 
     // Left: profile cards.
     int yl = top;
-    st->leftLabel = RECT{ xL, yl, xL + leftW, yl + S(h, 18) }; yl += S(h, 26);
+    st->leftLabel = RECT{ xL, yl, xL + leftW, yl + S(h, 20) }; yl += S(h, 26);
     for (std::size_t i = 0; i < st->names.size(); ++i) {
         RECT rc{ xL, yl, xL + leftW, yl + S(h, 52) };
         st->cards.push_back(rc);
@@ -191,8 +203,8 @@ void Layout(HWND h, Page* st) {
     yr += S(h, 30) + S(h, 26);
 
     if (!st->isDefault) {
-        st->gamesLabel = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 20);
-        st->gamesHint = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 28);
+        st->gamesLabel = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 20);
+        st->gamesHint = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 28);
         const auto rules = RulesOf(st->selected);
         st->emptyGames = RECT{};
         if (rules.empty()) { st->emptyGames = RECT{ xR, yr, rightEnd, yr + S(h, 40) }; yr += S(h, 48); }
@@ -226,7 +238,7 @@ void Layout(HWND h, Page* st) {
         }
         st->recentLabel = RECT{};
         if (!suggestions.empty()) {
-            st->recentLabel = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 24);
+            st->recentLabel = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 24);
             int x = xR;
             for (std::size_t i = 0; i < suggestions.size(); ++i) {
                 const std::wstring exe(prof::FileName(suggestions[i].exe));
@@ -242,34 +254,31 @@ void Layout(HWND h, Page* st) {
             yr += S(h, 40);
         }
         yr += S(h, 8);
-        st->shortcutLabel = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 24);
-        st->shortcutBtn = RECT{ xR, yr, xR + S(h, 190), yr + S(h, 30) };
-        st->shortcutClear = RECT{ st->shortcutBtn.right + gap, yr, st->shortcutBtn.right + gap + S(h, 80), yr + S(h, 30) };
+        st->shortcutLabel = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 24);
+        shortcutButtons(xR, yr, st->shortcutBtn, st->shortcutClear);
         AddHit(st, ID_SHORTCUT, st->shortcutBtn, !svc::session.readOnly);
         AddHit(st, ID_SHORTCUT_CLEAR, st->shortcutClear, prof::ShortcutFor(svc::session.catalog, st->selected) != 0 || st->capture == Capture::Profile);
         yr += S(h, 30) + S(h, 28);
     } else {
         st->gamesLabel = st->gamesHint = st->emptyGames = st->addRunning = st->addBrowse = st->recentLabel = RECT{};
-        st->shortcutLabel = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 24);
-        st->shortcutBtn = RECT{ xR, yr, xR + S(h, 190), yr + S(h, 30) };
-        st->shortcutClear = RECT{ st->shortcutBtn.right + gap, yr, st->shortcutBtn.right + gap + S(h, 80), yr + S(h, 30) };
+        st->shortcutLabel = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 24);
+        shortcutButtons(xR, yr, st->shortcutBtn, st->shortcutClear);
         AddHit(st, ID_SHORTCUT, st->shortcutBtn, !svc::session.readOnly);
         AddHit(st, ID_SHORTCUT_CLEAR, st->shortcutClear, prof::ShortcutFor(svc::session.catalog, st->selected) != 0 || st->capture == Capture::Profile);
         yr += S(h, 30) + S(h, 28);
     }
 
     // Automatic switching (application-wide).
-    st->autoLabel = RECT{ xR, yr, rightEnd, yr + S(h, 18) }; yr += S(h, 26);
+    st->autoLabel = RECT{ xR, yr, rightEnd, yr + S(h, 20) }; yr += S(h, 26);
     st->automatic = RECT{ xR, yr, rightEnd, yr + S(h, 28) }; AddHit(st, ID_AUTOMATIC, st->automatic, !svc::session.readOnly); yr += S(h, 36);
-    const int labelW = std::min(S(h, 200), rightW / 2);
+    const int labelW = std::min(S(h, 200), std::max(S(h,80), rightW-clearW-gap-S(h,100)));
     st->focusLabel = RECT{ xR, yr, xR + labelW, yr + S(h, 30) };
     st->focusCombo = RECT{ xR + labelW, yr, std::min(rightEnd, xR + labelW + S(h, 280)), yr + S(h, 30) };
     AddHit(st, ID_FOCUS_COMBO, st->focusCombo, !svc::session.readOnly); yr += S(h, 40);
     st->notify = RECT{ xR, yr, rightEnd, yr + S(h, 28) }; AddHit(st, ID_NOTIFY, st->notify, !svc::session.readOnly); yr += S(h, 40);
     auto shortcutRow = [&](RECT& label, RECT& btn, RECT& clear, int id, int clearId, bool assigned, bool capturing) {
         label = RECT{ xR, yr, xR + labelW, yr + S(h, 30) };
-        btn = RECT{ xR + labelW, yr, xR + labelW + S(h, 190), yr + S(h, 30) };
-        clear = RECT{ btn.right + gap, yr, btn.right + gap + S(h, 80), yr + S(h, 30) };
+        shortcutButtons(xR + labelW, yr, btn, clear);
         AddHit(st, id, btn, !svc::session.readOnly);
         AddHit(st, clearId, clear, assigned || capturing);
         yr += S(h, 38);
@@ -301,14 +310,14 @@ std::wstring CaptureText(Page* st, Capture which, unsigned shortcut) {
 
 void Render(HWND h, HDC hdc, const RECT&, void* user) {
     auto* st = static_cast<Page*>(user);
-    HGDIOBJ oldFont = SelectObject(hdc, GetStockObject(SYSTEM_FONT));
+    HGDIOBJ oldFont = SelectObject(hdc, UiLocaleFont(static_cast<HFONT>(GetStockObject(SYSTEM_FONT)), WinUtil_GetDpiForWindowCompat(h)));
     Graphics g(hdc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
     const COLORREF text = UiTheme::Color_Text(), muted = UiTheme::Color_TextMuted();
     const UINT one = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
     auto button = [&](int id, const RECT& rc, const std::wstring& label) {
-        CustomPage_DrawButton(g, hdc, rc, label, st->hotId == id, st->pressedId == id, Enabled(st, id));
+        CustomPage_DrawButton(g, hdc, rc, UiText(label.c_str()), st->hotId == id, st->pressedId == id, Enabled(st, id));
     };
     const auto& catalog = svc::session.catalog;
     const auto active = GlobalProfiles_GetActiveName();
@@ -317,14 +326,14 @@ void Render(HWND h, HDC hdc, const RECT&, void* user) {
     CustomPage_DrawRoundRect(g, st->status, UiTheme::Color_ControlBg(), UiTheme::Color_Border(), (float)S(h, 6));
     RECT statusText = st->status; statusText.left += S(h, 12);
     statusText.right = (svc::Automatic() && svc::Manual() ? st->returnAuto.left : st->undo.left) - S(h, 8);
-    CustomPage_DrawText(hdc, L"Active: " + active + L"   |   " + ModeText(), statusText, text, one);
-    if (FindHit(st, ID_RETURN_AUTO)) button(ID_RETURN_AUTO, st->returnAuto, L"Return to automatic");
-    button(ID_UNDO, st->undo, L"Undo edits");
+    CustomPage_DrawText(hdc, UiText(L"Active: ") + active + L"   |   " + ModeText(), statusText, text, one);
+    if (FindHit(st, ID_RETURN_AUTO)) button(ID_RETURN_AUTO, st->returnAuto, UiText(L"Return to automatic"));
+    button(ID_UNDO, st->undo, UiText(L"Undo edits"));
     if (st->error.bottom > st->error.top)
-        CustomPage_DrawText(hdc, svc::session.error, st->error, RGB(255, 185, 100), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        CustomPage_DrawText(hdc, svc::session.error.Resolve(), st->error, RGB(255, 185, 100), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
     // Profile cards.
-    CustomPage_DrawText(hdc, L"Profiles", st->leftLabel, muted, one);
+    CustomPage_DrawText(hdc, UiText(L"Profiles"), st->leftLabel, muted, one);
     for (std::size_t i = 0; i < st->cards.size(); ++i) {
         const RECT& rc = st->cards[i];
         const auto& name = st->names[i];
@@ -341,24 +350,24 @@ void Render(HWND h, HDC hdc, const RECT&, void* user) {
         RECT line2{ rc.left + S(h, 26), rc.top + S(h, 27), rc.right - S(h, 10), rc.bottom - S(h, 6) };
         CustomPage_DrawText(hdc, name, line1, text, one);
         std::wstring detail;
-        if (GlobalProfiles_IsDefault(name)) detail = L"When no game is in focus";
+        if (GlobalProfiles_IsDefault(name)) detail = UiText(L"When no game is in focus");
         else {
             const auto n = RulesOf(name).size();
-            detail = n == 0 ? L"No games" : n == 1 ? L"1 game" : std::to_wstring(n) + L" games";
+            detail = n == 0 ? UiText(L"No games") : n == 1 ? UiText(L"1 game") : std::to_wstring(n) + UiText(L" games");
         }
-        if (isActive) detail = L"Active  |  " + detail;
+        if (isActive) detail = UiText(L"Active  |  ") + detail;
         if (const unsigned s = prof::ShortcutFor(catalog, name)) detail += L"  |  " + ShortcutText(s);
         CustomPage_DrawText(hdc, detail, line2, muted, one);
     }
-    button(ID_NEW, st->newBtn, L"+ New profile");
-    button(ID_IMPORT, st->importBtn, L"Import...");
+    button(ID_NEW, st->newBtn, UiText(L"+ New profile"));
+    button(ID_IMPORT, st->importBtn, UiText(L"Import..."));
 
     // Selected profile.
     if (st->editKind != Edit::Rename) CustomPage_DrawText(hdc, st->selected, st->name, text, one);
     const bool selActive = prof::Same(st->selected, active);
-    std::wstring sub = selActive ? L"Active profile. Edits in Remap and Configuration are saved automatically."
-                                 : L"Not active. Activate it to edit its bindings and curves.";
-    if (st->isDefault) sub = (selActive ? L"Active. " : L"") + std::wstring(L"Used when no assigned game is in focus.");
+    std::wstring sub = selActive ? UiText(L"Active profile. Edits in Remap and Configuration are saved automatically.")
+                                 : UiText(L"Not active. Activate it to edit its bindings and curves.");
+    if (st->isDefault) sub = (selActive ? UiText(L"Active. ") : L"") + std::wstring(UiText(L"Used when no assigned game is in focus."));
     CustomPage_DrawText(hdc, sub, st->subtitle, muted, one);
     const wchar_t* actionLabels[5] = { selActive ? L"Active" : L"Activate", L"Duplicate", L"Rename", L"Export...", L"Delete" };
     const int actionIds[5] = { ID_ACTIVATE, ID_DUPLICATE, ID_RENAME, ID_EXPORT, ID_DELETE };
@@ -367,16 +376,16 @@ void Render(HWND h, HDC hdc, const RECT&, void* user) {
             const bool hot = st->hotId == ID_DELETE, pressed = st->pressedId == ID_DELETE;
             CustomPage_DrawRoundRect(g, st->actions[i], pressed ? RGB(82, 28, 34) : hot ? RGB(128, 41, 50) : RGB(108, 35, 43),
                 RGB(222, 78, 91), 3.0f);
-            CustomPage_DrawText(hdc, actionLabels[i], st->actions[i], RGB(255, 238, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            CustomPage_DrawText(hdc, UiText(actionLabels[i]), st->actions[i], RGB(255, 238, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else button(actionIds[i], st->actions[i], actionLabels[i]);
     }
 
     if (!st->isDefault) {
-        CustomPage_DrawText(hdc, L"Games", st->gamesLabel, text, one);
-        CustomPage_DrawText(hdc, L"This profile is selected automatically while one of these programs is in focus.", st->gamesHint, muted, one);
+        CustomPage_DrawText(hdc, UiText(L"Games"), st->gamesLabel, text, one);
+        CustomPage_DrawText(hdc, UiText(L"This profile is selected automatically while one of these programs is in focus."), st->gamesHint, muted, one);
         if (st->emptyGames.bottom > st->emptyGames.top) {
             CustomPage_DrawRoundRect(g, st->emptyGames, UiTheme::Color_PanelBg(), UiTheme::Color_Border(), (float)S(h, 6));
-            CustomPage_DrawText(hdc, L"No games yet. Start the game, then use \"Add running app\" or a suggestion below.",
+            CustomPage_DrawText(hdc, UiText(L"No games yet. Start the game, then use \"Add running app\" or a suggestion below."),
                 st->emptyGames, muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         for (const auto& row : st->rows) {
@@ -393,18 +402,18 @@ void Render(HWND h, HDC hdc, const RECT&, void* user) {
             RECT l1{ row.text.left, row.text.top, row.text.right, row.text.top + S(h, 18) };
             RECT l2{ row.text.left, row.text.top + S(h, 18), row.text.right, row.text.bottom };
             CustomPage_DrawText(hdc, std::wstring(prof::FileName(rule.exe)), l1, text, one);
-            std::wstring where = rule.title.empty() ? L"Any window" : L"Window title contains \"" + rule.title + L"\"";
+            std::wstring where = rule.title.empty() ? UiText(L"Any window") : UiCompose(L"Window title contains “{0}”", {rule.title});
             if (prof::IsFullPath(rule.exe)) where += L"  |  " + rule.exe;
             CustomPage_DrawText(hdc, where, l2, muted, one);
             const int titleId = ID_RULE_TITLE + int(row.index), removeId = ID_RULE_REMOVE + int(row.index);
             if (!(st->editKind == Edit::Title && st->editRule == row.index))
-                button(titleId, row.title, rule.title.empty() ? L"Match title..." : L"Edit title...");
+                button(titleId, row.title, rule.title.empty() ? UiText(L"Match title...") : UiText(L"Edit title..."));
             button(removeId, row.remove, L"X");
         }
-        button(ID_ADD_RUNNING, st->addRunning, L"Add running app...");
-        button(ID_ADD_BROWSE, st->addBrowse, L"Browse for EXE...");
+        button(ID_ADD_RUNNING, st->addRunning, UiText(L"Add running app..."));
+        button(ID_ADD_BROWSE, st->addBrowse, UiText(L"Browse for EXE..."));
         if (st->recentLabel.bottom > st->recentLabel.top) {
-            CustomPage_DrawText(hdc, L"Recently in focus (click to add):", st->recentLabel, muted, one);
+            CustomPage_DrawText(hdc, UiText(L"Recently in focus (click to add):"), st->recentLabel, muted, one);
             for (std::size_t i = 0; i < st->chips.size(); ++i) {
                 const bool hot = st->hotId == ID_RECENT + int(i);
                 CustomPage_DrawRoundRect(g, st->chips[i].rc, hot ? RGB(46, 46, 50) : UiTheme::Color_ControlBg(),
@@ -413,21 +422,21 @@ void Render(HWND h, HDC hdc, const RECT&, void* user) {
             }
         }
     }
-    CustomPage_DrawText(hdc, L"Profile shortcut (switches to this profile, manual mode)", st->shortcutLabel, text, one);
+    CustomPage_DrawText(hdc, UiText(L"Profile shortcut (Auto resumes when a game gains focus)"), st->shortcutLabel, text, one);
     button(ID_SHORTCUT, st->shortcutBtn, CaptureText(st, Capture::Profile, prof::ShortcutFor(catalog, st->selected)));
-    button(ID_SHORTCUT_CLEAR, st->shortcutClear, st->capture == Capture::Profile ? L"Cancel" : L"Clear");
+    button(ID_SHORTCUT_CLEAR, st->shortcutClear, st->capture == Capture::Profile ? UiText(L"Cancel") : UiText(L"Clear"));
 
-    CustomPage_DrawText(hdc, L"Automatic switching", st->autoLabel, text, one);
-    CustomPage_DrawCheckbox(g, hdc, h, st->automatic, L"Select the profile of the game in focus", catalog.automatic, Enabled(st, ID_AUTOMATIC));
-    CustomPage_DrawText(hdc, L"When a game loses focus:", st->focusLabel, catalog.automatic ? text : muted, one);
+    CustomPage_DrawText(hdc, UiText(L"Automatic switching"), st->autoLabel, text, one);
+    CustomPage_DrawCheckbox(g, hdc, h, st->automatic, UiText(L"Select the profile of the game in focus"), catalog.automatic, Enabled(st, ID_AUTOMATIC));
+    CustomPage_DrawText(hdc, UiText(L"When a game loses focus:"), st->focusLabel, catalog.automatic ? text : muted, one);
     if (st->combo) PremiumCombo::PaintRetainedFace(st->combo, hdc, st->focusCombo, st->hotId == ID_FOCUS_COMBO);
-    CustomPage_DrawCheckbox(g, hdc, h, st->notify, L"Show a notification when the profile changes", catalog.notify, Enabled(st, ID_NOTIFY));
-    CustomPage_DrawText(hdc, L"Next profile:", st->nextLabel, text, one);
+    CustomPage_DrawCheckbox(g, hdc, h, st->notify, UiText(L"Show a notification when the profile changes"), catalog.notify, Enabled(st, ID_NOTIFY));
+    CustomPage_DrawText(hdc, UiText(L"Next profile:"), st->nextLabel, text, one);
     button(ID_NEXT_SC, st->nextBtn, CaptureText(st, Capture::Next, catalog.nextShortcut));
-    button(ID_NEXT_SC_CLEAR, st->nextClear, st->capture == Capture::Next ? L"Cancel" : L"Clear");
-    CustomPage_DrawText(hdc, L"Return to automatic:", st->autoScLabel, text, one);
+    button(ID_NEXT_SC_CLEAR, st->nextClear, st->capture == Capture::Next ? UiText(L"Cancel") : UiText(L"Clear"));
+    CustomPage_DrawText(hdc, UiText(L"Return to automatic:"), st->autoScLabel, text, one);
     button(ID_AUTO_SC, st->autoScBtn, CaptureText(st, Capture::Auto, catalog.autoShortcut));
-    button(ID_AUTO_SC_CLEAR, st->autoScClear, st->capture == Capture::Auto ? L"Cancel" : L"Clear");
+    button(ID_AUTO_SC_CLEAR, st->autoScClear, st->capture == Capture::Auto ? UiText(L"Cancel") : UiText(L"Clear"));
     SelectObject(hdc, oldFont);
 }
 
@@ -442,19 +451,19 @@ int HitTest(Page* st, POINT client) {
 void Refresh(HWND h, Page* st) { Layout(h, st); InvalidateRect(h, nullptr, FALSE); }
 
 void ShowError(HWND h, const std::wstring& message) {
-    MessageBoxW(h, message.c_str(), L"Profiles", MB_OK | MB_ICONWARNING);
+    MessageBoxW(h, message.c_str(), UiText(L"Profiles"), MB_OK | MB_ICONWARNING);
 }
 
 bool StoreRule(HWND h, prof::Rule rule) {
     for (const auto& a : svc::session.catalog.games)
         if (prof::SameTarget(a, rule)) {
             if (prof::Same(a.profile, rule.profile)) return true;
-            ShowError(h, std::wstring(prof::FileName(rule.exe)) + L" is already assigned to \"" + a.profile + L"\". Remove it there first.");
+            ShowError(h, UiCompose(L"{0} is already assigned to “{1}”. Remove it there first.", {prof::FileName(rule.exe), a.profile}));
             return false;
         }
     auto next = svc::session.catalog;
     next.games.push_back(std::move(rule));
-    if (!svc::Store(std::move(next))) { ShowError(h, svc::session.error); return false; }
+    if (!svc::Store(std::move(next))) { ShowError(h, svc::session.error.Resolve()); return false; }
     return true;
 }
 
@@ -498,7 +507,7 @@ void AddRunningApp(HWND h, Page* st, const RECT& anchorContent) {
         items.push_back(std::move(item));
     }
     if (apps.empty()) {
-        halljoy::ui_menu::Item none; none.text = L"No accessible applications are running"; none.enabled = false;
+        halljoy::ui_menu::Item none; none.text = UiText(L"No accessible applications are running"); none.enabled = false;
         items.push_back(none);
     }
     RECT anchor = CustomPageSurface_ContentToClient(&st->surface, anchorContent);
@@ -508,13 +517,25 @@ void AddRunningApp(HWND h, Page* st, const RECT& anchorContent) {
     if (id && id <= apps.size()) AssignExe(h, st, apps[id - 1].path);
 }
 
+std::wstring FileDialogFilters(std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> filters) {
+    std::wstring result;
+    for (const auto& [label, pattern] : filters) {
+        result.append(label);
+        result.push_back(L'\0');
+        result.append(pattern);
+        result.push_back(L'\0');
+    }
+    return result;
+}
+
 void BrowseExe(HWND h, Page* st) {
     std::wstring path(32768, L'\0');
     OPENFILENAMEW of{ sizeof(of) };
-    of.hwndOwner = h; of.lpstrFilter = L"Applications (*.exe)\0*.exe\0\0";
+    const auto filters = FileDialogFilters({{UiText(L"Applications (*.exe)"), L"*.exe"}});
+    of.hwndOwner = h; of.lpstrFilter = filters.c_str();
     of.lpstrFile = path.data(); of.nMaxFile = static_cast<DWORD>(path.size());
     of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    of.lpstrTitle = L"Choose the game's executable (not its launcher)";
+    of.lpstrTitle = UiText(L"Choose the game's executable (not its launcher)");
     if (GetOpenFileNameW(&of)) AssignExe(h, st, path.c_str());
 }
 
@@ -561,9 +582,9 @@ void EndEdit(HWND h, Page* st, bool commit) {
     while (!value.empty() && value.front() == L' ') value.erase(value.begin());
     if (commit && kind == Edit::Rename && !value.empty() && value != st->selected) {
         const auto clean = GlobalProfiles_SanitizeName(value);
-        if (clean != value || !prof::NewName(value)) ShowError(h, L"Choose a unique name without \\ / : * ? \" < > |.");
+        if (clean != value || !prof::NewName(value)) ShowError(h, UiText(L"Choose a unique profile name without reserved characters."));
         else if (svc::Rename(st->selected, value)) st->selected = value;
-        else ShowError(h, svc::session.error);
+        else ShowError(h, svc::session.error.Resolve());
     }
     if (commit && kind == Edit::Title && st->editRule < svc::session.catalog.games.size()) {
         auto next = svc::session.catalog;
@@ -572,8 +593,8 @@ void EndEdit(HWND h, Page* st, bool commit) {
         bool clash = false;
         for (std::size_t i = 0; i < next.games.size(); ++i)
             if (i != st->editRule && prof::SameTarget(next.games[i], changed)) clash = true;
-        if (clash) ShowError(h, L"Another rule already uses this program and title.");
-        else if (changed.title != rule.title) { rule = changed; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error); }
+        if (clash) ShowError(h, UiText(L"Another rule already uses this program and title."));
+        else if (changed.title != rule.title) { rule = changed; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve()); }
     }
     Refresh(h, st);
 }
@@ -608,11 +629,11 @@ void SetShortcut(HWND h, Page* st, Capture which, unsigned shortcut) {
         next.shortcuts.erase(std::remove_if(next.shortcuts.begin(), next.shortcuts.end(),
             [&](const auto& s) { return prof::Same(s.profile, st->selected); }), next.shortcuts.end());
         if (shortcut) {
-            if (next.shortcuts.size() >= prof::kMaxProfileShortcuts) { ShowError(h, L"At most 12 profiles can have their own shortcut."); return; }
+            if (next.shortcuts.size() >= prof::kMaxProfileShortcuts) { ShowError(h, UiText(L"At most 12 profiles can have their own shortcut.")); return; }
             next.shortcuts.push_back({ st->selected, shortcut });
         }
     }
-    if (!svc::Store(std::move(next))) ShowError(h, svc::session.error);
+    if (!svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve());
 }
 
 void OnCaptured(HWND h, Page* st, unsigned result) {
@@ -620,8 +641,8 @@ void OnCaptured(HWND h, Page* st, unsigned result) {
     StopCapture(h, st);
     if (which != Capture::None && result && result != sc::kCaptureCancelled) {
         const DWORD error = App_ValidateCommandShortcut(ActionFor(st, which), result);
-        if (error == ERROR_ALREADY_ASSIGNED) ShowError(h, L"This shortcut is already used by another command.");
-        else if (error) ShowError(h, L"This key cannot be used as a shortcut.");
+        if (error == ERROR_ALREADY_ASSIGNED) ShowError(h, UiText(L"This shortcut is already used by another command."));
+        else if (error) ShowError(h, UiText(L"This key cannot be used as a shortcut."));
         else SetShortcut(h, st, which, result);
     }
     Refresh(h, st);
@@ -629,14 +650,14 @@ void OnCaptured(HWND h, Page* st, unsigned result) {
 
 void NewProfile(HWND h, Page* st) {
     std::vector<halljoy::ui_menu::Item> items(2);
-    items[0].id = 1; items[0].text = L"Copy of the active profile"; items[0].detail = GlobalProfiles_GetActiveName();
-    items[1].id = 2; items[1].text = L"Factory defaults"; items[1].detail = L"empty bindings";
+    items[0].id = 1; items[0].text = UiText(L"Copy of the active profile"); items[0].detail = GlobalProfiles_GetActiveName();
+    items[1].id = 2; items[1].text = UiText(L"Factory defaults"); items[1].detail = UiText(L"empty bindings");
     RECT anchor = CustomPageSurface_ContentToClient(&st->surface, st->newBtn);
     POINT pt{ anchor.left, anchor.bottom }; ClientToScreen(h, &pt);
     const UINT choice = halljoy::ui_menu::Track(h, items, pt);
     if (!choice) return;
     const auto name = prof::UniqueName(L"New profile");
-    if (name.empty() || !prof::Duplicate(GlobalProfiles_GetActiveName(), name, choice == 2)) { ShowError(h, L"Could not create a profile."); return; }
+    if (name.empty() || !prof::Duplicate(GlobalProfiles_GetActiveName(), name, choice == 2)) { ShowError(h, UiText(L"Could not create a profile.")); return; }
     st->selected = name;
     Refresh(h, st);
     BeginEdit(h, st, Edit::Rename, st->name, name);
@@ -647,10 +668,11 @@ void ExportProfile(HWND h, Page* st) {
     const auto suggested = st->selected + prof::kExportExtension;
     std::copy(suggested.begin(), suggested.end(), path.begin());
     OPENFILENAMEW of{ sizeof(of) };
-    of.hwndOwner = h; of.lpstrFilter = L"HallJoy profile (*.hjprofile)\0*.hjprofile\0\0";
+    const auto filters = FileDialogFilters({{UiText(L"HallJoy profile (*.hjprofile)"), L"*.hjprofile"}});
+    of.hwndOwner = h; of.lpstrFilter = filters.c_str();
     of.lpstrDefExt = L"hjprofile"; of.lpstrFile = path.data(); of.nMaxFile = static_cast<DWORD>(path.size());
     of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    of.lpstrTitle = L"Export profile";
+    of.lpstrTitle = UiText(L"Export profile");
     if (!GetSaveFileNameW(&of)) return;
     std::wstring error;
     if (!prof::Export(st->selected, svc::session.catalog, path.c_str(), error)) ShowError(h, error);
@@ -659,10 +681,12 @@ void ExportProfile(HWND h, Page* st) {
 void ImportProfile(HWND h, Page* st) {
     std::wstring path(32768, L'\0');
     OPENFILENAMEW of{ sizeof(of) };
-    of.hwndOwner = h; of.lpstrFilter = L"HallJoy profile (*.hjprofile)\0*.hjprofile\0All files\0*.*\0\0";
+    const auto filters = FileDialogFilters({
+        {UiText(L"HallJoy profile (*.hjprofile)"), L"*.hjprofile"}, {UiText(L"All files"), L"*.*"}});
+    of.hwndOwner = h; of.lpstrFilter = filters.c_str();
     of.lpstrFile = path.data(); of.nMaxFile = static_cast<DWORD>(path.size());
     of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    of.lpstrTitle = L"Import profile";
+    of.lpstrTitle = UiText(L"Import profile");
     if (!GetOpenFileNameW(&of)) return;
     prof::Imported imported; std::wstring error;
     if (!prof::Import(path.c_str(), imported, error)) { ShowError(h, error); return; }
@@ -675,11 +699,11 @@ void ImportProfile(HWND h, Page* st) {
         if (clash || next.games.size() >= prof::kMaxRules) { ++skipped; continue; }
         next.games.push_back(rule); ++added;
     }
-    if (added && !svc::Store(std::move(next))) ShowError(h, svc::session.error);
-    std::wstring message = L"Imported profile \"" + imported.name + L"\".";
-    if (added) message += L" Games assigned: " + std::to_wstring(added) + L".";
-    if (skipped) message += L" Games skipped because another profile already uses them: " + std::to_wstring(skipped) + L".";
-    MessageBoxW(h, message.c_str(), L"Profiles", MB_OK | MB_ICONINFORMATION);
+    if (added && !svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve());
+    std::wstring message = UiCompose(L"Imported profile “{0}”.", {imported.name});
+    if (added) message += L" " + UiCompose(L"Games assigned: {0}.", {std::to_wstring(added)});
+    if (skipped) message += L" " + UiCompose(L"Games skipped because another profile already uses them: {0}.", {std::to_wstring(skipped)});
+    MessageBoxW(h, message.c_str(), UiText(L"Profiles"), MB_OK | MB_ICONINFORMATION);
     Refresh(h, st);
 }
 
@@ -705,10 +729,10 @@ void Command(HWND h, Page* st, int id) {
     } else switch (id) {
     case ID_NEW: NewProfile(h, st); return;
     case ID_IMPORT: ImportProfile(h, st); break;
-    case ID_ACTIVATE: if (!svc::UserActivate(st->selected)) ShowError(h, svc::session.error); break;
+    case ID_ACTIVATE: if (!svc::UserActivate(st->selected)) ShowError(h, svc::session.error.Resolve()); break;
     case ID_DUPLICATE: {
         const auto name = prof::UniqueName(st->selected + L" copy");
-        if (name.empty() || !prof::Duplicate(st->selected, name)) { ShowError(h, L"Could not duplicate this profile."); break; }
+        if (name.empty() || !prof::Duplicate(st->selected, name)) { ShowError(h, UiText(L"Could not duplicate this profile.")); break; }
         st->selected = name; Refresh(h, st);
         BeginEdit(h, st, Edit::Rename, st->name, name);
         return;
@@ -716,8 +740,8 @@ void Command(HWND h, Page* st, int id) {
     case ID_RENAME: BeginEdit(h, st, Edit::Rename, st->name, st->selected); return;
     case ID_EXPORT: ExportProfile(h, st); break;
     case ID_DELETE:
-        if (MessageBoxW(h, (L"Delete profile \"" + st->selected + L"\" and its game assignments? A recovery copy is kept.").c_str(),
-                L"Profiles", MB_YESNO | MB_ICONQUESTION) == IDYES && !svc::Remove(st->selected)) ShowError(h, svc::session.error);
+        if (MessageBoxW(h, UiCompose(L"Delete profile “{0}” and its game assignments? A recovery copy is kept.", {st->selected}).c_str(),
+                UiText(L"Profiles"), MB_YESNO | MB_ICONQUESTION) == IDYES && !svc::Remove(st->selected)) ShowError(h, svc::session.error.Resolve());
         break;
     case ID_ADD_RUNNING: AddRunningApp(h, st, st->addRunning); break;
     case ID_ADD_BROWSE: BrowseExe(h, st); break;
@@ -727,8 +751,8 @@ void Command(HWND h, Page* st, int id) {
     case ID_SHORTCUT_CLEAR: if (st->capture == Capture::Profile) StopCapture(h, st); else SetShortcut(h, st, Capture::Profile, 0); break;
     case ID_NEXT_SC_CLEAR: if (st->capture == Capture::Next) StopCapture(h, st); else SetShortcut(h, st, Capture::Next, 0); break;
     case ID_AUTO_SC_CLEAR: if (st->capture == Capture::Auto) StopCapture(h, st); else SetShortcut(h, st, Capture::Auto, 0); break;
-    case ID_AUTOMATIC: { auto next = catalog; next.automatic = !next.automatic; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error); break; }
-    case ID_NOTIFY: { auto next = catalog; next.notify = !next.notify; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error); break; }
+    case ID_AUTOMATIC: { auto next = catalog; next.automatic = !next.automatic; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve()); break; }
+    case ID_NOTIFY: { auto next = catalog; next.notify = !next.notify; if (!svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve()); break; }
     case ID_FOCUS_COMBO:
         if (st->combo) {
             RECT view = CustomPageSurface_ContentToClient(&st->surface, st->focusCombo);
@@ -739,7 +763,7 @@ void Command(HWND h, Page* st, int id) {
         return;
     case ID_RETURN_AUTO: svc::ReturnToAutomatic(); break;
     case ID_UNDO:
-        if (MessageBoxW(h, L"Undo all edits made since this profile was activated?", L"Profiles", MB_YESNO | MB_ICONQUESTION) == IDYES)
+        if (MessageBoxW(h, UiText(L"Undo all edits made since this profile was activated?"), UiText(L"Profiles"), MB_YESNO | MB_ICONQUESTION) == IDYES)
             svc::Undo();
         break;
     default: return;
@@ -755,6 +779,7 @@ void SyncCombo(Page* st) {
 
 LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     Page* st = State(h);
+    if (st && m == UiLanguageChangedMessage()) { Layout(h,st); return 0; }
     if (st && m == PremiumCombo::MsgDropStateChanged()) {
         if (!w) { ShowWindow(reinterpret_cast<HWND>(l), SW_HIDE); CustomPageSurface_MarkDirty(h, &st->surface); }
         return 0;
@@ -766,8 +791,8 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_page = h;
         st->combo = PremiumCombo::Create(h, GetModuleHandleW(nullptr), 0, 0, 10, 10, kComboId, WS_CHILD | WS_TABSTOP);
         PremiumCombo::SetFont(st->combo, static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT)), false);
-        PremiumCombo::AddString(st->combo, L"Keep its profile while it runs");
-        PremiumCombo::AddString(st->combo, L"Switch to Default");
+        PremiumCombo::AddUiString(st->combo, L"Keep its profile while it runs");
+        PremiumCombo::AddUiString(st->combo, L"Switch to Default");
         ShowWindow(st->combo, SW_HIDE);
         SyncCombo(st);
         st->selected = GlobalProfiles_GetActiveName();
@@ -801,7 +826,7 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const int id = HitTest(st, pt);
             if (m == WM_LBUTTONDBLCLK && id >= ID_CARD && id < ID_RULE_TITLE) {
                 const std::size_t i = static_cast<std::size_t>(id - ID_CARD);
-                if (i < st->names.size() && !svc::UserActivate(st->names[i])) ShowError(h, svc::session.error);
+                if (i < st->names.size() && !svc::UserActivate(st->names[i])) ShowError(h, svc::session.error.Resolve());
                 Refresh(h, st);
                 return 0;
             }
@@ -850,7 +875,7 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (st) {
             if (st->edit) EndEdit(h, st, true);
             if (st->combo) { PremiumCombo::ShowDropDown(st->combo, false); ShowWindow(st->combo, SW_HIDE); }
-            CustomPageSurface_HandleScrollMessage(h, &st->surface, &st->scroll, m, w, l, S(h, 54));
+            CustomPageSurface_HandleScrollMessage(h, &st->surface, &st->scroll, m, w, l, S(h, 54), {&st->scrollY});
             st->scrollY = st->surface.scrollY;
             return 0;
         }
@@ -859,7 +884,7 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (st && LOWORD(w) == kComboId && HIWORD(w) == CBN_SELCHANGE) {
             auto next = svc::session.catalog;
             next.focusLoss = PremiumCombo::GetCurSel(st->combo) == 1 ? prof::FocusLoss::FollowFocus : prof::FocusLoss::KeepWhileRunning;
-            if (next.focusLoss != svc::session.catalog.focusLoss && !svc::Store(std::move(next))) ShowError(h, svc::session.error);
+            if (next.focusLoss != svc::session.catalog.focusLoss && !svc::Store(std::move(next))) ShowError(h, svc::session.error.Resolve());
             SyncCombo(st);
             Refresh(h, st);
             return 0;
@@ -888,14 +913,14 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // --- Header selector -------------------------------------------------------------
 // Always visible at the right end of the tab strip, in the width that is left:
-//   Full    - profile drop-down + mode button "Auto" / "Manual" / "Auto off"
-//   Compact - narrower drop-down + mode button "Auto" / "Manual" / "Off"
+//   Full    - profile drop-down + mode button "Auto" / "Auto edit" / "Auto off"
+//   Compact - narrower drop-down + mode button "Auto" / "Auto edit" / "Off"
 //   Icon    - profile button (initial; opens the profile menu) + square mode
 //             button (status dot)
 // The mode button always works the same: Auto -> automatic switching off,
-// Off -> on, Manual -> return to automatic.
+// Off -> on, Auto edit -> follow the current game now.
 constexpr int kSelectorCombo = 7811;
-enum class SelectorMode { Full, Compact, Icon };
+enum class SelectorMode : unsigned { Full = 0, Compact = 1, Icon = 2 };
 // hot: 0 none, 1 mode button, 2 profile button (icon mode)
 struct Selector { HWND combo = nullptr; RECT chip{}; RECT button{}; int hot = 0; SelectorMode mode = SelectorMode::Full; };
 
@@ -905,12 +930,12 @@ void ModeClick(HWND h) {
     if (svc::Automatic() && svc::Manual()) { svc::ReturnToAutomatic(); return; }
     auto next = svc::session.catalog;
     next.automatic = !next.automatic;
-    if (!svc::Store(std::move(next))) MessageBoxW(h, svc::session.error.c_str(), L"Profiles", MB_OK | MB_ICONWARNING);
+    if (!svc::Store(std::move(next))) MessageBoxW(h, svc::session.error.Resolve().c_str(), UiText(L"Profiles"), MB_OK | MB_ICONWARNING);
 }
 
 std::wstring ChipText(bool compact) {
     if (!svc::Automatic()) return compact ? L"Off" : L"Auto off";
-    return svc::Manual() ? L"Manual" : L"Auto";
+    return svc::Manual() && !compact ? L"Auto edit" : L"Auto";
 }
 COLORREF StatusColor() {
     if (!svc::Automatic()) return UiTheme::Color_TextMuted();
@@ -927,7 +952,7 @@ void SelectorFill(HWND h) {
         PremiumCombo::AddString(s->combo, names[i].c_str());
         if (prof::Same(names[i], GlobalProfiles_GetActiveName())) sel = static_cast<int>(i);
     }
-    PremiumCombo::AddString(s->combo, L"Manage profiles...");
+    PremiumCombo::AddUiString(s->combo, L"Manage profiles...");
     PremiumCombo::SetDropMaxVisible(s->combo, 12);
     PremiumCombo::SetCurSel(s->combo, sel, false);
     InvalidateRect(h, nullptr, FALSE);
@@ -942,10 +967,12 @@ void SelectorLayout(HWND h, Selector* s) {
         s->button = RECT{ s->chip.left - S(h, 4) - rc.bottom, rc.top, s->chip.left - S(h, 4), rc.bottom };
         ShowWindow(s->combo, SW_HIDE);
     } else {
-        const int chipW = s->mode == SelectorMode::Full ? S(h, 74) : S(h, 56);
-        s->chip = RECT{ rc.right - chipW, rc.top + inset, rc.right, rc.bottom - inset };
-        SetWindowPos(s->combo, nullptr, 0, 0, std::max<int>(10, s->chip.left - S(h, 6)), rc.bottom,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        const int chipW = std::max(s->mode == SelectorMode::Full ? S(h,74) : S(h,56),
+            static_cast<int>(TextSize(h, UiText(ChipText(s->mode == SelectorMode::Compact).c_str())).cx)+S(h,20));
+        s->chip = RECT{ rc.right - chipW - inset, rc.top + inset, rc.right - inset, rc.bottom - inset };
+        SetWindowPos(s->combo, nullptr, inset, inset, std::max<int>(10, s->chip.left - S(h, 6) - inset), rc.bottom - 2*inset,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+        InvalidateRect(s->combo, nullptr, FALSE);
     }
     InvalidateRect(h, nullptr, FALSE);
 }
@@ -957,28 +984,28 @@ void ShowProfileMenu(HWND h, const RECT& anchorClient) {
         halljoy::ui_menu::Item item;
         item.id = kMenuProfileBase + static_cast<UINT>(i);
         item.text = names[i];
-        if (prof::Same(names[i], GlobalProfiles_GetActiveName())) item.detail = L"active";
+        if (prof::Same(names[i], GlobalProfiles_GetActiveName())) item.detail = UiText(L"Active");
         items.push_back(std::move(item));
     }
     items.push_back(halljoy::ui_menu::Separator());
-    halljoy::ui_menu::Item automatic; automatic.id = kMenuAutomatic; automatic.text = L"Automatic switching";
-    automatic.detail = svc::Automatic() ? L"on" : L"off"; items.push_back(automatic);
+    halljoy::ui_menu::Item automatic; automatic.id = kMenuAutomatic; automatic.text = UiText(L"Automatic switching");
+    automatic.detail = UiText(svc::Automatic() ? L"on" : L"off"); items.push_back(automatic);
     if (svc::Automatic() && svc::Manual()) {
-        halljoy::ui_menu::Item back; back.id = kMenuReturnAuto; back.text = L"Return to automatic"; items.push_back(back);
+        halljoy::ui_menu::Item back; back.id = kMenuReturnAuto; back.text = UiText(L"Return to automatic"); items.push_back(back);
     }
-    halljoy::ui_menu::Item manage; manage.id = kMenuManage; manage.text = L"Manage profiles..."; items.push_back(manage);
+    halljoy::ui_menu::Item manage; manage.id = kMenuManage; manage.text = UiText(L"Manage profiles..."); items.push_back(manage);
     POINT pt{ anchorClient.left, anchorClient.bottom }; ClientToScreen(h, &pt);
     const UINT id = halljoy::ui_menu::Track(h, items, pt);
     if (id == kMenuReturnAuto) svc::ReturnToAutomatic();
     else if (id == kMenuAutomatic) {
         auto next = svc::session.catalog;
         next.automatic = !next.automatic;
-        if (!svc::Store(std::move(next))) MessageBoxW(h, svc::session.error.c_str(), L"Profiles", MB_OK | MB_ICONWARNING);
+        if (!svc::Store(std::move(next))) MessageBoxW(h, svc::session.error.Resolve().c_str(), UiText(L"Profiles"), MB_OK | MB_ICONWARNING);
     }
     else if (id == kMenuManage) PostMessageW(GetParent(h), WM_APP_PROFILES_OPEN_TAB, 0, 0);
     else if (id >= kMenuProfileBase && id - kMenuProfileBase < names.size()) {
         if (!svc::UserActivate(names[id - kMenuProfileBase]))
-            MessageBoxW(h, svc::session.error.c_str(), L"Profiles", MB_OK | MB_ICONWARNING);
+            MessageBoxW(h, svc::session.error.Resolve().c_str(), UiText(L"Profiles"), MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -989,6 +1016,7 @@ void DrawDot(Graphics& g, const RECT& area, int diameter, COLORREF color) {
 
 LRESULT CALLBACK SelectorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     auto* s = reinterpret_cast<Selector*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (s && m == UiLanguageChangedMessage()) { SelectorLayout(h,s); return 0; }
     switch (m) {
     case WM_CREATE:
         s = new Selector();
@@ -1022,8 +1050,8 @@ LRESULT CALLBACK SelectorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 const std::wstring letter(1, name.empty() ? L'?' : static_cast<wchar_t>(towupper(name[0])));
                 CustomPage_DrawText(mem, letter, s->button, UiTheme::Color_Text(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
-                CustomPage_DrawRoundRect(g, s->chip, chipFill, chipBorder, (float)S(h, 10));
-                CustomPage_DrawText(mem, ChipText(s->mode == SelectorMode::Compact), s->chip,
+                CustomPage_DrawRoundRect(g, s->chip, chipFill, chipBorder, (float)S(h, 4));
+                CustomPage_DrawText(mem, UiText(ChipText(s->mode == SelectorMode::Compact).c_str()), s->chip,
                     svc::Automatic() ? UiTheme::Color_Text() : UiTheme::Color_TextMuted(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             SelectObject(mem, oldFont);
@@ -1054,7 +1082,7 @@ LRESULT CALLBACK SelectorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (sel == count - 1) { SelectorFill(h); PostMessageW(GetParent(h), WM_APP_PROFILES_OPEN_TAB, 0, 0); return 0; }
             wchar_t name[260]{};
             PremiumCombo::GetLBText(s->combo, sel, name, 260);
-            if (!svc::UserActivate(name)) MessageBoxW(h, svc::session.error.c_str(), L"Profiles", MB_OK | MB_ICONWARNING);
+            if (!svc::UserActivate(name)) MessageBoxW(h, svc::session.error.Resolve().c_str(), UiText(L"Profiles"), MB_OK | MB_ICONWARNING);
             SelectorFill(h);
             return 0;
         }
@@ -1091,13 +1119,27 @@ HWND ProfileSelector_Create(HWND parent, HINSTANCE instance) {
     return g_selector;
 }
 
-void ProfileSelector_Place(HWND selector, HWND tab) {
+void ProfileSelector_Place(HWND selector, HWND tab, bool tabSetChanged) {
     if (!selector || !tab) return;
     auto* s = reinterpret_cast<Selector*>(GetWindowLongPtrW(selector, GWLP_USERDATA));
+    RECT previous{};
+    const bool wasVisible = (GetWindowLongW(selector, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (wasVisible && GetWindowRect(selector, &previous))
+        MapWindowPoints(nullptr, tab, reinterpret_cast<POINT*>(&previous), 2);
     const int count = TabCtrl_GetItemCount(tab);
     RECT last{}, tabRc{};
-    if (count <= 0 || !TabCtrl_GetItemRect(tab, count - 1, &last)) { ShowWindow(selector, SW_HIDE); return; }
+    if (count <= 0 || !TabCtrl_GetItemRect(tab, count - 1, &last)) {
+        ShowWindow(selector, SW_HIDE);
+        InvalidateRect(tab, &previous, FALSE);
+        return;
+    }
     GetClientRect(tab, &tabRc);
+#if defined(HALLJOY_RUST_MAPPING)
+    HallJoyProfileSelectorPlacement placement{};
+    halljoy_profile_selector_place_v1(tabRc.right, &last, WinUtil_GetDpiForWindowCompat(tab), &placement);
+    const RECT next = placement.bounds;
+    const auto mode = static_cast<SelectorMode>(placement.mode);
+#else
     const int height = std::max<int>(WinUtil_ScalePx(tab, 22), last.bottom - last.top - WinUtil_ScalePx(tab, 2));
     const int room = static_cast<int>(tabRc.right - last.right) - WinUtil_ScalePx(tab, 10);
     // Never hidden: shrink to the room that is left, down to one square button.
@@ -1105,11 +1147,41 @@ void ProfileSelector_Place(HWND selector, HWND tab) {
     int width = std::min(WinUtil_ScalePx(tab, 300), room);
     if (width < WinUtil_ScalePx(tab, 200)) { mode = SelectorMode::Compact; width = std::min(WinUtil_ScalePx(tab, 180), room); }
     if (width < WinUtil_ScalePx(tab, 130)) { mode = SelectorMode::Icon; width = height * 2 + WinUtil_ScalePx(tab, 4); }
-    if (s) s->mode = mode;
-    POINT origin{ tabRc.right - width - WinUtil_ScalePx(tab, 2), last.top + (last.bottom - last.top - height) / 2 };
+    const LONG right = tabRc.right - WinUtil_ScalePx(tab, 2);
+    const LONG top = last.top + (last.bottom - last.top - height) / 2;
+    const RECT next{right - width, top, right, top + height};
+#endif
+    const bool boundsChanged = !wasVisible || !EqualRect(&previous, &next);
+    if (!boundsChanged && !tabSetChanged && s && s->mode == mode) return;
+
+    if (s) {
+        if (PremiumCombo::GetDroppedState(s->combo)) PremiumCombo::ShowDropDown(s->combo, false);
+        s->mode = mode;
+    }
+    POINT origin{next.left, next.top};
     MapWindowPoints(tab, GetParent(selector), &origin, 1);
-    SetWindowPos(selector, HWND_TOP, origin.x, origin.y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    if (s) SelectorLayout(selector, s); // the mode may change without a size change
+    if (boundsChanged) {
+        SetWindowPos(selector, HWND_TOP, origin.x, origin.y, next.right - next.left, next.bottom - next.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+    }
+    const bool sizeChanged = next.right - next.left != previous.right - previous.left ||
+        next.bottom - next.top != previous.bottom - previous.top;
+    if (s && (!boundsChanged || !sizeChanged)) SelectorLayout(selector, s);
+
+    // Repaint the exposed strip and the new face from their own painters.
+    // In particular, the native tab update can leave the old combo's arrow in
+    // the strip when the optional MIDI tab shifts the selector to the right.
+    RECT damage{};
+    UnionRect(&damage, &previous, &next);
+    if (tabSetChanged) {
+        RECT page = tabRc;
+        TabCtrl_AdjustRect(tab, FALSE, &page);
+        const RECT header{tabRc.left, tabRc.top, tabRc.right, page.top};
+        UnionRect(&damage, &damage, &header);
+    }
+    InvalidateRect(tab, &damage, FALSE);
+    InvalidateRect(selector, nullptr, FALSE);
+    if (s) InvalidateRect(s->combo, nullptr, FALSE);
 }
 
 void ProfilesUi_Refresh() {
@@ -1122,13 +1194,101 @@ void ProfilesUi_Refresh() {
     }
 }
 
+#if defined(HALLJOY_RUST_MAPPING)
+bool ProfileSelector_TestReflow() {
+    return halljoy::test_desktop::RunOnPrivateDesktop(L"HallJoyProfileReflow", [] {
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TAB_CLASSES};
+        if (!InitCommonControlsEx(&controls)) return false;
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        const HWND root = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_CLIPCHILDREN,
+            0, 0, 1100, 400, nullptr, nullptr, instance, nullptr);
+        if (!root) return false;
+        const HWND tab = CreateWindowW(WC_TABCONTROLW, L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_FIXEDWIDTH,
+            0, 0, 850, 200, root, nullptr, instance, nullptr);
+        const HWND selector = ProfileSelector_Create(root, instance);
+        if (!tab || !selector) {
+            DestroyWindow(root);
+            return false;
+        }
+        ShowWindow(root, SW_SHOWNOACTIVATE);
+        auto* state = reinterpret_cast<Selector*>(GetWindowLongPtrW(selector, GWLP_USERDATA));
+        TabCtrl_SetItemSize(tab, S(tab, 100), S(tab, 24));
+        TCITEMW item{TCIF_TEXT};
+        item.pszText = const_cast<LPWSTR>(L"Profiles");
+        TabCtrl_InsertItem(tab, 0, &item);
+        RECT firstTab{};
+        TabCtrl_GetItemRect(tab, 0, &firstTab);
+
+        auto clearUpdates = [&] {
+            ValidateRect(tab, nullptr);
+            ValidateRect(selector, nullptr);
+            ValidateRect(state->combo, nullptr);
+        };
+        auto boundsInTab = [&] {
+            RECT bounds{};
+            GetWindowRect(selector, &bounds);
+            MapWindowPoints(nullptr, tab, reinterpret_cast<POINT*>(&bounds), 2);
+            return bounds;
+        };
+        bool ok = state && state->combo;
+        if (ok) {
+            for (const int room : {225, 260}) {
+                SetWindowPos(tab, nullptr, 0, 0, firstTab.right + S(tab, room), S(tab, 180), SWP_NOZORDER);
+                ProfileSelector_Place(selector, tab);
+                const RECT before = boundsInTab();
+                const int selected = PremiumCombo::GetCurSel(state->combo);
+                ok &= state->mode == SelectorMode::Full && IsWindowVisible(state->combo);
+                item.pszText = const_cast<LPWSTR>(L"MIDI settings");
+                for (int repeat = 0; repeat < 3; ++repeat) {
+                    const bool icon = room == 225;
+                    ok &= TabCtrl_InsertItem(tab, 1, &item) == 1;
+                    clearUpdates();
+                    ProfileSelector_Place(selector, tab, true);
+                    const RECT after = boundsInTab();
+                    const POINT exposed{before.left + 1, before.top + 1};
+                    RECT update{};
+                    ok &= state->mode == (icon ? SelectorMode::Icon : SelectorMode::Compact) &&
+                        after.left > before.left && IsWindowVisible(state->combo) == !icon &&
+                        GetUpdateRect(tab, &update, FALSE) && PtInRect(&update, exposed) &&
+                        GetUpdateRect(selector, nullptr, FALSE);
+                    ok &= TabCtrl_DeleteItem(tab, 1) != FALSE;
+                    clearUpdates();
+                    ProfileSelector_Place(selector, tab, true);
+                    const RECT restored = boundsInTab();
+                    ok &= state->mode == SelectorMode::Full && EqualRect(&before, &restored) &&
+                        IsWindowVisible(state->combo) && GetUpdateRect(state->combo, nullptr, FALSE) &&
+                        PremiumCombo::GetCurSel(state->combo) == selected;
+                }
+            }
+        }
+        DestroyWindow(root);
+        return ok;
+    });
+}
+#endif
+
 #if defined(HALLJOY_ANALOG_SIMULATOR)
-#include "test_thread_desktop.h"
 bool ProfilesPage_Test() {
     return halljoy::test_desktop::RunOnPrivateDesktop(L"HallJoyProfilesTest", []() -> bool {
+        extern bool PremiumCombo_TestLocalizedSearch();
+        if (!PremiumCombo_TestLocalizedSearch()) return false;
         HWND root = CreateWindowW(L"STATIC", L"Profiles test", WS_POPUP, 0, 0, 900, 640, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         HWND view = ProfilesPage_Create(root, GetModuleHandleW(nullptr));
         bool ok = view != nullptr && ProfilesPage_Window() == view;
+        // Actual selector/service entry: a manual choice must keep Auto armed.
+        const auto savedSession=svc::session;const auto savedPolicy=svc::policy;
+        svc::session.catalog.automatic=true;svc::session.catalog.focusLoss=prof::FocusLoss::FollowFocus;
+        svc::session.catalog.games={{L"edit-game.exe",L"",L"Editing test"}};
+        ok &= svc::UserActivate(GlobalProfiles_GetActiveName()) && svc::Automatic() && svc::Manual();
+        prof::Focus own;own.ownWindow=true;
+        svc::policy.ManualSelection(own);
+        ok &= svc::TargetForFocus(own).empty() && svc::Manual() && ChipText(false)==L"Auto edit";
+        prof::Focus desktop;desktop.exe=L"explorer.exe";desktop.pid=21;
+        ok &= svc::TargetForFocus(desktop).empty() && svc::Manual();
+        prof::Focus game;game.exe=L"edit-game.exe";game.pid=22;
+        ok &= svc::TargetForFocus(game)==L"Editing test" && !svc::Manual() && svc::Automatic() && ChipText(false)==L"Auto";
+        svc::session=savedSession;svc::policy=savedPolicy;
         if (view) {
             Page* st = State(view);
             const auto before = GlobalProfiles_GetActiveName();
@@ -1145,6 +1305,20 @@ bool ProfilesPage_Test() {
             ok &= st && st->name.top > st->newBtn.bottom;
             SendMessageW(view, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA * 3)), 0);
             ok &= st && st->scrollY >= 0;
+            const auto savedLanguage = halljoy::ui_language::Get();
+            for (unsigned language = 0; language < halljoy::ui_language::count; ++language) {
+                halljoy::ui_language::Set(static_cast<halljoy::ui_language::Language>(language));
+                for (int width : {420,640,760,1100}) {
+                    SetWindowPos(view,nullptr,0,0,S(view,width),S(view,300),SWP_NOZORDER);
+                    Layout(view,st);
+                    const int edge = CustomPageSurface_GetScrollTrackRect(view).left-S(view,8);
+                    for (const auto& pair : {std::make_pair(st->shortcutBtn,st->shortcutClear),
+                                            std::make_pair(st->nextBtn,st->nextClear),std::make_pair(st->autoScBtn,st->autoScClear)})
+                        ok &= pair.second.right <= edge && pair.first.right+S(view,8) <= pair.second.left &&
+                            pair.first.right > pair.first.left && pair.second.right > pair.second.left;
+                }
+            }
+            halljoy::ui_language::Set(savedLanguage);
             DestroyWindow(view);
             ok &= ProfilesPage_Window() == nullptr;
         }
@@ -1155,14 +1329,28 @@ bool ProfilesPage_Test() {
         auto shown = [](HWND w) { return (GetWindowLongW(w, GWL_STYLE) & WS_VISIBLE) != 0; }; // root stays hidden
         auto* sel = selector ? reinterpret_cast<Selector*>(GetWindowLongPtrW(selector, GWLP_USERDATA)) : nullptr;
         ok &= selector && shown(selector) && sel && sel->mode == SelectorMode::Full;
+        if (sel && sel->combo) {
+            RECT bounds{}; GetClientRect(sel->combo,&bounds);
+            HDC dc=CreateCompatibleDC(nullptr);
+            HBITMAP bitmap=CreateBitmap(bounds.right,bounds.bottom,1,32,nullptr);
+            const auto previous=SelectObject(dc,bitmap);
+            SendMessageW(sel->combo,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT);
+            // Both top corners must expose the parent background, not a square
+            // control/arrow fill. The centre still contains the control face.
+            ok &= GetPixel(dc,0,0)==UiTheme::Color_PanelBg() &&
+                GetPixel(dc,bounds.right-1,0)==UiTheme::Color_PanelBg() &&
+                GetPixel(dc,bounds.right/2,2)==UiTheme::Color_ControlBg();
+            SelectObject(dc,previous); DeleteObject(bitmap); DeleteDC(dc);
+        }
         // Less room: never hidden, never over the tabs, just more compact.
         RECT last{}; TabCtrl_GetItemRect(tab, 0, &last);
         auto fits = [&]() { RECT r{}; GetWindowRect(selector, &r); MapWindowPoints(nullptr, root, reinterpret_cast<POINT*>(&r), 2);
             POINT edge{ last.right, 0 }; MapWindowPoints(tab, root, &edge, 1); return r.left >= edge.x; };
-        SetWindowPos(tab, nullptr, 0, 0, last.right + 190, 200, SWP_NOZORDER);
+        // Use the same logical-pixel scale as the production mode thresholds.
+        SetWindowPos(tab, nullptr, 0, 0, last.right + S(tab, 190), 200, SWP_NOZORDER);
         ProfileSelector_Place(selector, tab);
         ok &= shown(selector) && sel && sel->mode == SelectorMode::Compact && fits();
-        SetWindowPos(tab, nullptr, 0, 0, last.right + 80, 200, SWP_NOZORDER);
+        SetWindowPos(tab, nullptr, 0, 0, last.right + S(tab, 80), 200, SWP_NOZORDER);
         ProfileSelector_Place(selector, tab);
         RECT icon{}; GetClientRect(selector, &icon);
         ok &= shown(selector) && sel && sel->mode == SelectorMode::Icon && fits() &&

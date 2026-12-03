@@ -1,3 +1,4 @@
+#include "ui_language.h"
 // settings_ini.cpp
 #include "perf_trace.h"
 #include "block_keys_policy.h"
@@ -196,6 +197,7 @@ static bool KeySettingsIni_SaveToSettingsIni(const wchar_t* path)
 {
     bool ok = true;
     // rewrite the whole section
+    ok &= halljoy::ini::WriteBatch::Put(L"BindingCurves",nullptr,nullptr,path)!=FALSE;
     ok &= halljoy::ini::WriteBatch::Put(L"KeyDeadzone", nullptr, nullptr, path) != FALSE;
 
     std::vector<std::pair<uint16_t, KeyDeadzone>> all;
@@ -206,12 +208,14 @@ static bool KeySettingsIni_SaveToSettingsIni(const wchar_t* path)
         uint16_t hid = kv.first;
         const KeyDeadzone& ks = kv.second;
 
-        wchar_t kUse[64], kInv[64], kMode[64];
+        wchar_t kUse[64], kInv[64], kMode[64], kButtonUse[64], kButtonThreshold[64];
         wchar_t kLow[64], kHigh[64], kADZ[64], kCap[64];
         wchar_t kC1X[64], kC1Y[64], kC2X[64], kC2Y[64];
         wchar_t kC1W[64], kC2W[64];
 
         swprintf_s(kUse, L"%u_Use", (unsigned)hid);
+        swprintf_s(kButtonUse,L"%u_ButtonUse",(unsigned)hid);
+        swprintf_s(kButtonThreshold,L"%u_ButtonThreshold",(unsigned)hid);
         swprintf_s(kInv, L"%u_Inv", (unsigned)hid);
         swprintf_s(kMode, L"%u_Mode", (unsigned)hid);
 
@@ -229,6 +233,10 @@ static bool KeySettingsIni_SaveToSettingsIni(const wchar_t* path)
         swprintf_s(kC2W, L"%u_C2W", (unsigned)hid);
 
         ok &= IniWriteI32(L"KeyDeadzone", kUse, ks.useUnique ? 1 : 0, path);
+        const auto splitKey=std::to_wstring(hid)+L"_SeparateBindings";
+        ok &= IniWriteI32(L"KeyDeadzone",splitKey.c_str(),ks.separateBindingCurves?1:0,path);
+        ok &= IniWriteI32(L"KeyDeadzone",kButtonUse,ks.useUniqueButtonThreshold?1:0,path);
+        ok &= IniWriteI32(L"KeyDeadzone",kButtonThreshold,static_cast<int>(lroundf(ks.buttonPressThreshold*1000.0f)),path);
 
         if (ks.invert) ok &= IniWriteI32(L"KeyDeadzone", kInv, 1, path);
         if (ks.curveMode != 0) ok &= IniWriteI32(L"KeyDeadzone", kMode, (int)ks.curveMode, path);
@@ -252,7 +260,50 @@ static bool KeySettingsIni_SaveToSettingsIni(const wchar_t* path)
         ok &= IniWriteI32(L"KeyDeadzone", kC1W, (int)lroundf(w1 * 1000.0f), path);
         ok &= IniWriteI32(L"KeyDeadzone", kC2W, (int)lroundf(w2 * 1000.0f), path);
     }
+    const auto bindingCurves=KeySettings_CaptureBindingCurves();
+    for(const auto& entry:*bindingCurves) {
+        const auto& c=entry.curve;
+        const auto name=std::to_wstring(entry.hid)+L"_"+std::to_wstring(entry.pad)+L"_"+std::to_wstring(entry.action);
+        std::wstring text=std::to_wstring(c.invert?1:0)+L","+std::to_wstring(c.curveMode);
+        for(float v:{c.low,c.high,c.antiDeadzone,c.outputCap,c.cp1_x,c.cp1_y,c.cp2_x,c.cp2_y,c.cp1_w,c.cp2_w})
+            text+=L","+std::to_wstring((int)std::lround(v*1000.f));
+        ok &= halljoy::ini::WriteBatch::Put(L"BindingCurves",name.c_str(),text.c_str(),path)!=FALSE;
+    }
     return ok;
+}
+
+static bool BindingCurvesIni_Prepare(const wchar_t* path,PreparedKeySettings& prepared) {
+    std::vector<std::wstring> keys;
+    if(!ReadSectionKeys(L"BindingCurves",path,keys)) {
+        wchar_t probe[4]{};return GetPrivateProfileSectionW(L"BindingCurves",probe,4,path)==0;
+    }
+    BindingCurveTable curves;
+    std::unordered_set<uint32_t> identities;
+    auto tokens=[](const std::wstring& text,wchar_t delimiter,unsigned count,std::vector<uint32_t>& out) {
+        size_t begin=0;out.clear();
+        for(unsigned i=0;i<count;++i) {
+            auto end=text.find(delimiter,begin);uint32_t v=0;
+            if((i+1==count)!=(end==std::wstring::npos))return false;
+            auto part=text.substr(begin,end==std::wstring::npos?end:end-begin);
+            if(!halljoy::ini::Unsigned(part,65535,v))return false;
+            out.push_back(v);begin=end+1;
+        }
+        return true;
+    };
+    for(const auto& key:keys) {
+        std::vector<uint32_t> id,v;std::wstring text;
+        if(!tokens(key,L'_',3,id) || !halljoy::keycode::IsSupported((uint16_t)id[0]) || id[1]>=4 || id[2]>=25 ||
+            !identities.insert(KeySettings_BindingCurveId((uint16_t)id[0],id[1],id[2])).second ||
+            !halljoy::ini::Read(path,L"BindingCurves",key.c_str(),text) || !tokens(text,L',',12,v))return false;
+        if(v[0]>1 || v[1]>1)return false;
+        for(unsigned i=2;i<v.size();++i)if(v[i]>1000)return false;
+        KeyDeadzone c{};c.invert=v[0]!=0;c.curveMode=(uint8_t)v[1];
+        c.low=v[2]/1000.f;c.high=v[3]/1000.f;c.antiDeadzone=v[4]/1000.f;c.outputCap=v[5]/1000.f;
+        c.cp1_x=v[6]/1000.f;c.cp1_y=v[7]/1000.f;c.cp2_x=v[8]/1000.f;c.cp2_y=v[9]/1000.f;
+        c.cp1_w=v[10]/1000.f;c.cp2_w=v[11]/1000.f;
+        curves.push_back({(uint16_t)id[0],(uint8_t)id[1],(uint8_t)id[2],c});
+    }
+    prepared.bindings=KeySettings_PrepareBindingCurves(std::move(curves));return true;
 }
 
 static bool KeySettingsIni_Prepare(const wchar_t* path, PreparedKeySettings& prepared)
@@ -264,7 +315,7 @@ static bool KeySettingsIni_Prepare(const wchar_t* path, PreparedKeySettings& pre
         wchar_t probe[4]{};
         if (GetPrivateProfileSectionW(L"KeyDeadzone", probe, 4, path) != 0) return false;
         prepared = KeySettings_Prepare(values);
-        return true;
+        return BindingCurvesIni_Prepare(path,prepared);
     }
 
     std::unordered_set<uint16_t> hids;
@@ -284,12 +335,14 @@ static bool KeySettingsIni_Prepare(const wchar_t* path, PreparedKeySettings& pre
 
     for (uint16_t hid : hids)
     {
-        wchar_t kUse[64], kInv[64], kMode[64];
+        wchar_t kUse[64], kInv[64], kMode[64], kButtonUse[64], kButtonThreshold[64];
         wchar_t kLow[64], kHigh[64], kADZ[64], kCap[64];
         wchar_t kC1X[64], kC1Y[64], kC2X[64], kC2Y[64];
         wchar_t kC1W[64], kC2W[64];
 
         swprintf_s(kUse, L"%u_Use", (unsigned)hid);
+        swprintf_s(kButtonUse,L"%u_ButtonUse",(unsigned)hid);
+        swprintf_s(kButtonThreshold,L"%u_ButtonThreshold",(unsigned)hid);
         swprintf_s(kInv, L"%u_Inv", (unsigned)hid);
         swprintf_s(kMode, L"%u_Mode", (unsigned)hid);
 
@@ -326,6 +379,10 @@ static bool KeySettingsIni_Prepare(const wchar_t* path, PreparedKeySettings& pre
 
         KeyDeadzone ks;
         ks.useUnique = (use != 0);
+        const auto splitKey=std::to_wstring(hid)+L"_SeparateBindings";
+        ks.separateBindingCurves=IniReadI32(L"KeyDeadzone",splitKey.c_str(),0,path)!=0;
+        ks.useUniqueButtonThreshold=IniReadI32(L"KeyDeadzone",kButtonUse,0,path)!=0;
+        ks.buttonPressThreshold=IniReadFloat1000(L"KeyDeadzone",kButtonThreshold,0.10f,path);
         ks.invert = (inv != 0);
         ks.curveMode = (uint8_t)((mode == 0) ? 0 : 1);
 
@@ -345,7 +402,7 @@ static bool KeySettingsIni_Prepare(const wchar_t* path, PreparedKeySettings& pre
         values.emplace_back(hid, ks);
     }
     prepared = KeySettings_Prepare(values);
-    return true;
+    return BindingCurvesIni_Prepare(path,prepared);
 }
 
 static bool ValidateProfileNumbers(const wchar_t* path, bool complete)
@@ -360,6 +417,10 @@ static bool ValidateProfileNumbers(const wchar_t* path, bool complete)
         }
         return true;
     };
+    // Added after the original profile schema: missing means legacy10%.
+    std::wstring buttonThresholdText;std::uint32_t buttonThresholdNumber=0;
+    if (!halljoy::ini::Read(path,L"Input",L"ButtonPressThreshold",buttonThresholdText) ||
+        (!buttonThresholdText.empty() && !halljoy::ini::Unsigned(buttonThresholdText,INT_MAX,buttonThresholdNumber)))return false;
     return validate(L"Main", {L"VirtualGamepads",
         L"VirtualGamepadsEnabled", L"SparkPollMode", L"SparkRowLimit",
         L"MouseToStickEnabled", L"MouseToStickTarget", L"MouseToStickSensitivity",
@@ -396,12 +457,19 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
     const bool profileOnly = (!loadWindow && !loadLayout && !loadActiveProfileKey);
     // Optional application preference, never part of a gameplay profile schema.
     std::uint32_t diagnosticLogging = 0, blockAllowAltTab = 1, blockHotkey = 0;
+    std::uint32_t midiAllowAltTab = 1, midiBlockHotkey = 0;
     if (!profileOnly) {
         std::wstring text;
         if (!halljoy::ini::Read(path, L"Main", L"DiagnosticLogging", text) ||
             (!text.empty() && !halljoy::ini::Unsigned(text, 1, diagnosticLogging))) return false;
         if (!halljoy::ini::Read(path, L"Main", L"BlockKeysAllowAltTab", text) ||
             (!text.empty() && !halljoy::ini::Unsigned(text, 1, blockAllowAltTab))) return false;
+        midiAllowAltTab = blockAllowAltTab;
+        if (!halljoy::ini::Read(path, L"Window", L"MidiBlockKeysAllowAltTab", text) ||
+            (!text.empty() && !halljoy::ini::Unsigned(text, 1, midiAllowAltTab))) return false;
+        if (!halljoy::ini::Read(path, L"Window", L"MidiBlockKeysShortcut", text) ||
+            (!text.empty() && !halljoy::ini::Unsigned(text, 4095, midiBlockHotkey)) ||
+            !halljoy::shortcuts::Valid(midiBlockHotkey)) return false;
         // Current format: HID key + modifiers. The legacy virtual-key chord is
         // converted once so an existing shortcut keeps working after update.
         if (!halljoy::ini::Read(path, L"Main", L"BlockKeysShortcut", text)) return false;
@@ -479,6 +547,7 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
     float c1w = IniReadFloat1000(L"Input", L"Cp1W", c1wDef, path);
     float c2w = IniReadFloat1000(L"Input", L"Cp2W", c2wDef, path);
 
+    const float buttonPressThreshold=IniReadFloat1000(L"Input",L"ButtonPressThreshold",0.10f,path);
     UINT curveMode = IniReadU32(L"Input", L"CurveMode", curveModeDef, path);
     int invert = IniReadI32(L"Input", L"Invert", invertDef, path);
     int snappy = IniReadI32(L"Input", L"SnappyJoystick", snappyDef, path);
@@ -567,10 +636,14 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
     int winY = std::numeric_limits<int>::min();
     int winVersion = 0, winDpi = 0, winMaximized = 0;
     bool minimizeToTray = false, closeToTray = false;
+    auto language = halljoy::ui_language::Language::English;
     unsigned pauseShortcuts[3]{};
     bool pauseSeparate = false;
     if (loadWindow)
     {
+        wchar_t languageCode[32]{};
+        GetPrivateProfileStringW(L"Window", L"Language", L"en", languageCode, _countof(languageCode), path);
+        language = halljoy::ui_language::Parse(languageCode);
         winW = IniReadI32(L"Window", L"Width", Settings_GetMainWindowWidthPx(), path);
         winH = IniReadI32(L"Window", L"Height", Settings_GetMainWindowHeightPx(), path);
         winX = IniReadI32(L"Window", L"PosX", std::numeric_limits<int>::min(), path);
@@ -616,6 +689,7 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
     Settings_SetInputBezierCp2W(ClampF(c2w, 0.0f, 1.0f));
 
     Settings_SetInputCurveMode(curveMode);
+    Settings_SetButtonPressThreshold(buttonPressThreshold);
     Settings_SetInputInvert(invert != 0);
     Settings_SetSnappyJoystick(snappy != 0);
     Settings_SetLastKeyPriority(lastKeyPriority != 0);
@@ -647,6 +721,8 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
         Settings_SetDiagnosticLogging(diagnosticLogging != 0);
         Settings_SetBlockKeysAllowAltTab(blockAllowAltTab != 0);
         Settings_SetBlockKeysHotkey(blockHotkey);
+        halljoy::midi::blockKeysAllowAltTab.store(midiAllowAltTab != 0, std::memory_order_release);
+        halljoy::midi::blockKeysShortcut.store(midiBlockHotkey, std::memory_order_release);
         OverlayServer_SetUseRawDepth(overlayUseRawDepth != 0);
         OverlayServer_SetConfiguredPort((uint16_t)std::clamp<UINT>(overlayPort, 1u, 65535u));
         OverlayServer_SetFillDirection(overlayFillDirection == (UINT)OverlayFillDirection::TopDown
@@ -670,6 +746,7 @@ static bool SettingsIni_Load_Core(const wchar_t* path, bool loadWindow, bool loa
     }
     if (loadWindow)
     {
+        halljoy::ui_language::Set(language);
         Settings_SetMainWindowWidthPx(winW);
         Settings_SetMainWindowHeightPx(winH);
         Settings_SetMainWindowPosXPx(winX);
@@ -723,10 +800,13 @@ bool SettingsIni_LoadProfile(const wchar_t* path)
 // Curve presets are stored separately by KeyboardProfiles (CurvePresets folder).
 static bool SettingsIni_WriteWindow(const wchar_t* tmpPath)
 {
-    bool ok = IniWriteI32(L"Window", L"PauseShortcutToggle", static_cast<int>(Settings_GetPauseShortcut(0)), tmpPath);
+    bool ok = halljoy::ini::WriteBatch::Put(L"Window", L"Language", halljoy::ui_language::Code(), tmpPath) != FALSE;
+    ok &= IniWriteI32(L"Window", L"PauseShortcutToggle", static_cast<int>(Settings_GetPauseShortcut(0)), tmpPath);
     ok &= IniWriteI32(L"Window", L"PauseShortcutPause", static_cast<int>(Settings_GetPauseShortcut(1)), tmpPath);
     ok &= IniWriteI32(L"Window", L"PauseShortcutResume", static_cast<int>(Settings_GetPauseShortcut(2)), tmpPath);
     ok &= IniWriteI32(L"Window", L"PauseSeparate", Settings_GetPauseSeparate() ? 1 : 0, tmpPath);
+    ok &= IniWriteI32(L"Window", L"MidiBlockKeysAllowAltTab", halljoy::midi::blockKeysAllowAltTab.load(), tmpPath);
+    ok &= IniWriteI32(L"Window", L"MidiBlockKeysShortcut", static_cast<int>(halljoy::midi::blockKeysShortcut.load()), tmpPath);
     // The legacy single-key value is superseded; drop it so it cannot shadow.
     ok &= halljoy::ini::WriteBatch::Put(L"Window", L"PauseHotkeys", nullptr, tmpPath) != FALSE;
     ok &= IniWriteI32(L"Window", L"Width", Settings_GetMainWindowWidthPx(), tmpPath);
@@ -772,6 +852,7 @@ static bool SettingsIni_Save_Internal(
     ok &= IniWriteFloat1000(L"Input", L"Cp2W", Settings_GetInputBezierCp2W(), tmpPath);
 
     ok &= IniWriteU32(L"Input", L"CurveMode", Settings_GetInputCurveMode(), tmpPath);
+    ok &= IniWriteFloat1000(L"Input",L"ButtonPressThreshold",Settings_GetButtonPressThreshold(),tmpPath);
     ok &= IniWriteI32(L"Input", L"Invert", Settings_GetInputInvert() ? 1 : 0, tmpPath);
     ok &= IniWriteI32(L"Input", L"SnappyJoystick", Settings_GetSnappyJoystick() ? 1 : 0, tmpPath);
     ok &= IniWriteI32(L"Input", L"LastKeyPriority", Settings_GetLastKeyPriority() ? 1 : 0, tmpPath);
@@ -897,14 +978,17 @@ namespace
         auto* context = static_cast<SettingsTransactionContext*>(rawContext);
         if (context->kind == SettingsTransactionKind::WindowUpdate) {
             const wchar_t* names[] = {L"Width", L"Height", L"PosX", L"PosY", L"PlacementVersion", L"Dpi", L"Maximized", L"MinimizeToTray", L"CloseToTray",
-                L"PauseShortcutToggle", L"PauseShortcutPause", L"PauseShortcutResume", L"PauseSeparate"};
+                L"PauseShortcutToggle", L"PauseShortcutPause", L"PauseShortcutResume", L"PauseSeparate",
+                L"MidiBlockKeysAllowAltTab", L"MidiBlockKeysShortcut"};
             const int values[] = {Settings_GetMainWindowWidthPx(), Settings_GetMainWindowHeightPx(),
                 Settings_GetMainWindowPosXPx(), Settings_GetMainWindowPosYPx(), Settings_GetMainWindowPlacementVersion(),
                 Settings_GetMainWindowDpi(), Settings_GetMainWindowMaximized() ? 1 : 0,
                 Settings_GetMinimizeToTray() ? 1 : 0, Settings_GetCloseToTray() ? 1 : 0,
                 static_cast<int>(Settings_GetPauseShortcut(0)), static_cast<int>(Settings_GetPauseShortcut(1)),
-                static_cast<int>(Settings_GetPauseShortcut(2)), Settings_GetPauseSeparate() ? 1 : 0};
-            bool valid = true;
+                static_cast<int>(Settings_GetPauseShortcut(2)), Settings_GetPauseSeparate() ? 1 : 0,
+                halljoy::midi::blockKeysAllowAltTab.load() ? 1 : 0,
+                static_cast<int>(halljoy::midi::blockKeysShortcut.load())};
+            bool valid = ReadExpectedIniValue(temporaryPath, L"Window", L"Language", halljoy::ui_language::Code());
             for (size_t i = 0; i < _countof(names); ++i) {
                 wchar_t expected[32]{};
                 if (values[i] == std::numeric_limits<int>::min()) wcscpy_s(expected, L"{missing}");

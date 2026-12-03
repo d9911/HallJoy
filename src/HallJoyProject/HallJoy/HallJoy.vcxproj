@@ -18,6 +18,11 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <ItemDefinitionGroup Condition="'$(HallJoyMidi)'!='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>HALLJOY_DISABLE_MIDI;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <AdditionalOptions>/utf-8 /we4828 %(AdditionalOptions)</AdditionalOptions>
@@ -123,6 +128,12 @@
     <TargetName>HallJoy</TargetName>
     <HallJoyBuildVariant>ProviderV2Qualification</HallJoyBuildVariant>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(HallJoyRustMapping)'=='true'">
+    <TargetName>HallJoy</TargetName>
+    <HallJoyBuildVariant>RustMapping</HallJoyBuildVariant>
+    <HallJoyRustRoot>$(ProjectDir)..\..\HallJoyRust</HallJoyRustRoot>
+    <HallJoyRustTarget>$(HallJoyBuildRoot)obj\rust-mapping</HallJoyRustTarget>
+  </PropertyGroup>
   <PropertyGroup>
     <OutDir>$(HallJoyBuildRoot)bin\$(HallJoyBuildVariant)\$(Configuration)\$(Platform)\</OutDir>
     <IntDir>$(HallJoyBuildRoot)obj\$(HallJoyBuildVariant)\$(Configuration)\$(Platform)\</IntDir>
@@ -185,6 +196,15 @@
     <ClCompile>
       <PreprocessorDefinitions>HALLJOY_DIAGNOSTIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(HallJoyRustMapping)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>HALLJOY_RUST_MAPPING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(HallJoyRustRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(HallJoyRustTarget)\x86_64-pc-windows-msvc\release\halljoy_mapping.lib;ntdll.lib;userenv.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(HallJoyStabilityTrace)'=='true'">
     <ClCompile>
@@ -366,6 +386,11 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="ui_language.h" />
+    <ClInclude Include="ui_font.h" />
+    <ClInclude Include="support_banner_session.h" />
+    <ClInclude Include="ui_language_win32.h" />
+    <ClInclude Include="ui_translations.inc" />
     <ClInclude Include="app.h" />
     <ClInclude Include="bounded_ini.h" />
     <ClInclude Include="layout_ini_section.h" />
@@ -393,6 +418,7 @@
     <ClInclude Include="sayo_layout_state.h" />
     <ClInclude Include="sparkplayjoy_layout.h" />
     <ClInclude Include="backend_curve.h" />
+    <ClInclude Include="button_threshold.h" />
     <ClInclude Include="bindings.h" />
     <ClInclude Include="binding_actions.h" />
     <ClInclude Include="curve_clipboard.h" />
@@ -511,6 +537,15 @@
     <ClInclude Include="remap_guide.h" />
     <ClInclude Include="remap_icons.h" />
     <ClInclude Include="remap_panel.h" />
+    <ClInclude Include="midi_profile.h" />
+    <ClInclude Include="midi_performance.h" />
+    <ClInclude Include="midi_observation_rust.h" />
+    <ClInclude Include="midi_engine.h" />
+    <ClInclude Include="midi_touch.h" />
+    <ClInclude Include="midi_settings_page.h" />
+    <ClInclude Include="midi_output.h" />
+    <ClInclude Include="midi_tester.h" />
+    <ClInclude Include="midi_event_queue.h" />
     <ClInclude Include="remap_hint_motion.h" />
     <ClInclude Include="window_placement_policy.h" />
     <ClInclude Include="window_placement_windows.h" />
@@ -549,7 +584,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="app.cpp" />
-    <ClCompile Include="analog_host_client.cpp" />
+    <ClCompile Include="native_only_analog_host.cpp" />
     <ClCompile Include="analog_simulator_backend.cpp">
       <ExcludedFromBuild Condition="'$(HallJoyAnalogSimulator)'!='true'">true</ExcludedFromBuild>
     </ClCompile>
@@ -584,7 +619,6 @@
     <ClCompile Include="custom_page_controls.cpp" />
     <ClCompile Include="custom_page_surface.cpp" />
     <ClCompile Include="debug_log.cpp" />
-    <ClCompile Include="embedded_analog_stack.cpp" />
     <ClCompile Include="gamepad_render.cpp" />
     <ClCompile Include="global_profiles.cpp" />
     <ClCompile Include="ini_util.cpp" />
@@ -603,7 +637,9 @@
     <ClCompile Include="keyboard_subpages.cpp" />
     <ClCompile Include="keyboard_ui.cpp" />
     <ClCompile Include="key_settings.cpp" />
-    <ClCompile Include="main.cpp" />
+    <ClCompile Include="main.cpp">
+      <PreprocessorDefinitions Condition="'$(HallJoyRustUiDefault)'=='true'">HALLJOY_RUST_UI_DEFAULT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="mouse_ipc.cpp" />
     <ClCompile Include="overlay_server.cpp" />
     <ClCompile Include="premium_combo_anim.cpp" />
@@ -661,6 +697,17 @@
     <ClCompile Include="neo65_backend.cpp" />
     <ClCompile Include="corsair_vanguard_backend.cpp" />
     <ClCompile Include="corsair_k70_tkl_backend.cpp" />
+    <ClCompile Include="aula_f75_backend.cpp" />
+    <ClCompile Include="mchose_gt75_backend.cpp" />
+    <ClInclude Include="mchose_gt75_backend.h" />
+    <ClInclude Include="mchose_gt75_client.h" />
+    <ClInclude Include="mchose_gt75_protocol.h" />
+    <ClInclude Include="mchose_gt75_factory.h" />
+    <ClInclude Include="mchose_gt75_self_test.h" />
+    <ClInclude Include="aula_f75_backend.h" />
+    <ClInclude Include="aula_f75_client.h" />
+    <ClInclude Include="aula_f75_protocol.h" />
+    <ClInclude Include="aula_f75_factory.h" />
     <ClInclude Include="corsair_k70_tkl_protocol.h" />
     <ClInclude Include="corsair_vanguard_backend.h" />
     <ClInclude Include="corsair_vanguard_protocol.h" />
@@ -672,9 +719,12 @@
     <ClCompile Include="mchose_jet75_backend.cpp" />
     <ClInclude Include="mchose_jet75_backend.h" />
     <ClInclude Include="mchose_jet75_protocol.h" />
+    <ClInclude Include="madlions_nano68_protocol.h" />
+    <ClInclude Include="mchose_ace60_protocol.h" />
     <ClCompile Include="steelseries_apex_backend.cpp" />
     <ClInclude Include="steelseries_apex_backend.h" />
     <ClInclude Include="steelseries_apex_protocol.h" />
+    <ClInclude Include="steelseries_apex_mini_protocol.h" />
     <ClInclude Include="rongyuan_stream_backend.h" />
     <ClInclude Include="alumix104_backend.h" />
     <ClInclude Include="alumix104_protocol.h" />
@@ -718,6 +768,8 @@
     <ClCompile Include="remap_guide.cpp" />
     <ClCompile Include="remap_icons.cpp" />
     <ClCompile Include="remap_panel.cpp" />
+    <ClCompile Include="midi_output.cpp" Condition="'$(HallJoyMidi)'=='true'" />
+    <ClCompile Include="midi_settings_page.cpp" Condition="'$(HallJoyMidi)'=='true'" />
     <ClCompile Include="remap_startselect.cpp" />
     <ClCompile Include="remap_sticks.cpp" />
     <ClCompile Include="remap_triggers.cpp" />
@@ -727,10 +779,28 @@
     <ClCompile Include="settings_ini.cpp" />
     <ClCompile Include="ui_theme.cpp" />
     <ClCompile Include="win_util.cpp" />
-  <ClCompile Include="analog_provider_v2.cpp" /><ClCompile Include="native_analog_snapshot_adapter.cpp" /><ClCompile Include="provider_v2_data_plane_layout.cpp" /><ClCompile Include="provider_v2_data_plane_windows.cpp" /><ClCompile Include="provider_v2_snapshot_broker.cpp" /><ClCompile Include="provider_v2_controller_shadow.cpp" /><ClCompile Include="provider_v2_qualification_model.cpp" /><ClCompile Include="provider_v2_qualification_report.cpp" /><ClCompile Include="configured_xusb_builder.cpp" /><ClCompile Include="xusb_output_adapter.cpp" /><ClCompile Include="native_analog_backend_registry.cpp" /><ClCompile Include="runtime_supervisor.cpp" /><ClCompile Include="engine_runtime_owner.cpp" /><ClCompile Include="engine_runtime_ui_bridge.cpp" /><ClCompile Include="instance_guard.cpp" /></ItemGroup>
+  <ClCompile Include="analog_provider_v2.cpp" /><ClCompile Include="native_analog_snapshot_adapter.cpp" /><ClCompile Include="provider_v2_data_plane_layout.cpp" /><ClCompile Include="provider_v2_snapshot_broker.cpp" /><ClCompile Include="provider_v2_controller_shadow.cpp" /><ClCompile Include="provider_v2_qualification_model.cpp" /><ClCompile Include="provider_v2_qualification_report.cpp" /><ClCompile Include="configured_xusb_builder.cpp" /><ClCompile Include="xusb_output_adapter.cpp" /><ClCompile Include="native_analog_backend_registry.cpp" /><ClCompile Include="runtime_supervisor.cpp" /><ClCompile Include="engine_runtime_owner.cpp" /><ClCompile Include="engine_runtime_ui_bridge.cpp" /><ClCompile Include="instance_guard.cpp" /></ItemGroup>
+  <ItemGroup Condition="'$(HallJoyRustMapping)'=='true'">
+    <ClInclude Include="rust_mapping_runtime.h" />
+    <ClCompile Include="rust_mapping_runtime.cpp" />
+    <ClCompile Include="keychron_depth_backend.cpp" Condition="'$(HallJoyKeychronOnboardExperimental)'=='true'" />
+    <ClCompile Include="keychron_far_backend.cpp" />
+    <ClCompile Include="wooting_rust_backend.cpp" />
+    <ClCompile Include="drunkdeer_rust_backend.cpp" />
+    <ClCompile Include="razer_rust_backend.cpp" />
+    <ClCompile Include="nuphy_rust_backend.cpp" />
+    <ClCompile Include="madlions_rust_backend.cpp" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="BuildRustMapping" BeforeTargets="PrepareForBuild" DependsOnTargets="CheckUiLocalization" Condition="'$(HallJoyRustMapping)'=='true'">
+    <Error Condition="'$(Configuration)|$(Platform)'!='Release|x64'" Text="The Rust mapping build uses Release x64." />
+    <Exec Command="cargo rustc --manifest-path &quot;$(HallJoyRustRoot)\Cargo.toml&quot; --target-dir &quot;$(HallJoyRustTarget)&quot; --target x86_64-pc-windows-msvc --release --locked --offline --jobs 2 --lib -- -Ctarget-feature=+crt-static" />
+  </Target>
+  <Target Name="CheckUiLocalization" BeforeTargets="ClCompile">
+    <Exec Command="python &quot;$(ProjectDir)..\tests\ui_localization_coverage_static_audit.py&quot; --require-complete" />
+  </Target>
   <Target Name="CheckSourceEncoding" BeforeTargets="ClCompile">
-    <Exec Command="py &quot;$(ProjectDir)..\tests\source_encoding_static_audit.py&quot;" />
+    <Exec Command="python &quot;$(ProjectDir)..\tests\source_encoding_static_audit.py&quot;" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

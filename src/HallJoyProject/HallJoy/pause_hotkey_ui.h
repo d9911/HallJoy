@@ -19,7 +19,7 @@ static bool Global_SavePauseSettings(HWND hWnd,const unsigned (&shortcuts)[3],bo
     if(SettingsIni_SaveWindow(AppPaths_SettingsIni().c_str())) return true;
     for(unsigned i=0;i<3;++i) Settings_SetPauseShortcut(i,old[i]);
     Settings_SetPauseSeparate(oldSeparate);
-    MessageBoxW(hWnd,L"Could not save shortcuts. The previous settings are unchanged.",L"HallJoy",MB_OK|MB_ICONWARNING);
+    MessageBoxW(hWnd,UiText(L"Could not save shortcuts. The previous settings are unchanged."),L"HallJoy",MB_OK|MB_ICONWARNING);
     return false;
 }
 static bool Global_SavePauseShortcut(HWND hWnd,unsigned slot,unsigned shortcut)
@@ -41,9 +41,9 @@ static void Global_OnShortcutCaptured(HWND hWnd,GlobalSettingsPageState* st,unsi
     if(result && result!=halljoy::shortcuts::kCaptureCancelled) {
         const DWORD error=App_ValidatePauseShortcut(slot,result);
         if(error==ERROR_ALREADY_ASSIGNED)
-            GlobalToast_ShowNearCursor(hWnd,st,L"This shortcut is already used by another command.");
+            GlobalToast_ShowNearCursor(hWnd,st,UiText(L"This shortcut is already used by another command."));
         else if(error)
-            GlobalToast_ShowNearCursor(hWnd,st,L"This key cannot be used as a shortcut.");
+            GlobalToast_ShowNearCursor(hWnd,st,UiText(L"This key cannot be used as a shortcut."));
         else Global_SavePauseShortcut(hWnd,slot,result);
     }
     CustomPageSurface_MarkDirty(hWnd,&st->surface);

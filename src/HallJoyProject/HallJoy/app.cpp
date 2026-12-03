@@ -1,3 +1,4 @@
+#include "ui_language.h"
 #include "perf_trace.h"
 #include "keychron_onboard_backend.h"
 #include "input_path_diagnostics.h"
@@ -14,6 +15,7 @@
 #include "logitech_rapid_backend.h"
 #include "melgeek_made68air_backend.h"
 #include "rongyuan_stream_backend.h"
+#include "aula_f75_backend.h"
 #include "irok_na87_diagnostic.h"
 #include "aula_mini60_diagnostic.h"
 #include "drunkdeer_nuphy_probe.h"
@@ -32,10 +34,12 @@
 #include <vector>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <cwctype>
 #include <cwchar>
@@ -70,10 +74,18 @@ static halljoy::tray::Window g_tray;
 #include "overlay_server.h"
 #include "mouse_bind_codes.h"
 #include "raw_input_packet_size.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_windows_host.h"
+#include "test_thread_desktop.h"
+#endif
 #include "digital_keyboard_state.h"
 #include "input_privilege_warning.h"
 #include "input_privilege_windows.h"
 #include "block_keys_policy.h"
+#ifndef HALLJOY_DISABLE_MIDI
+#include "midi_output.h"
+#include "analog_observation.h"
+#endif
 #include "pause_hotkeys.h"
 #include "input_shortcuts_runtime.h"
 #include "keyboard_scan_hid.h"
@@ -116,6 +128,7 @@ static const UINT_PTR UI_TIMER_ID = 2;
 static const UINT_PTR SETTINGS_SAVE_TIMER_ID = 3;
 static const UINT SETTINGS_SAVE_TIMER_MS = 350;
 static constexpr UINT_PTR WINDOW_SAVE_TIMER_ID = 14;
+static constexpr UINT WINDOW_SAVE_DELAY_MS = 350;
 static constexpr UINT_PTR WINDOW_REFIT_TIMER_ID = 15;
 // K4 HE with HallJoy onboard firmware that appeared after the engine started
 // (or was busy then): one automatic Pause+Resume moves it to the onboard
@@ -126,6 +139,18 @@ static constexpr UINT_PTR K4_TAKEOVER_TIMER_ID = 16;
 static constexpr UINT_PTR ENGINE_RESUME_RETRY_TIMER_ID = 17;
 static constexpr UINT kResumeRetryDelaysMs[] = { 1000, 2000, 4000, 8000, 15000, 30000 };
 static std::atomic<bool> g_resumeWanted{ false };
+static halljoy::pause_hotkey::DeferredResume g_shortcutResume;
+static std::atomic<unsigned> g_resumeKeyObservations{0};
+static std::atomic<unsigned> g_resumeInputEvidence{0};
+enum ResumeEvidence : unsigned {
+    ResumeHookActivity = 1u << 0,
+    ResumeHookRelease = 1u << 1,
+    ResumeRawActivity = 1u << 2,
+    ResumeRawReadFailed = 1u << 3,
+    ResumeRawForegroundDown = 1u << 4,
+    ResumeRawBackgroundDown = 1u << 6,
+    ResumeWindowDown = 1u << 8
+};
 static unsigned g_resumeRetryAttempts = 0;
 static bool g_k4TakeoverPausing = false;
 static unsigned g_k4TakeoverAttempts = 0;
@@ -303,6 +328,9 @@ static void App_ParseCommandLine()
 static halljoy::block_keys::PressRoutes g_blockPressRoutes;
 static std::array<std::atomic<ULONGLONG>, 256> g_hookDigital{};
 static constexpr UINT WM_APP_BLOCK_TOGGLED = WM_APP + 368;
+#ifndef HALLJOY_DISABLE_MIDI
+static constexpr UINT WM_APP_MIDI_BLOCK_TOGGLED = WM_APP + 396;
+#endif
 static DWORD g_keyboardHookError = ERROR_SUCCESS;
 static void SeedBlockPressRoutes();
 
@@ -332,7 +360,7 @@ DWORD App_ValidatePauseShortcut(unsigned slot, unsigned shortcut)
     if (shortcut == Settings_GetBlockKeysHotkey()) return ERROR_ALREADY_ASSIGNED;
     if (slot != 0 && Settings_GetPauseShortcut(slot == 1 ? 2 : 1) == shortcut) return ERROR_ALREADY_ASSIGNED;
     const auto bindings = halljoy::shortcuts::CurrentBindings();
-    for (unsigned i = 4; i < bindings.size(); ++i) // game profile commands
+    for (unsigned i = 4; i < bindings.size(); ++i) // profile and MIDI block commands
         if (bindings[i] == shortcut) return ERROR_ALREADY_ASSIGNED;
     return ERROR_SUCCESS;
 }
@@ -378,12 +406,16 @@ static bool ShortcutApplicable(halljoy::shortcuts::Action action)
     {
     case Action::BlockToggle:
         return !g_engineUiInputPassThrough.load(std::memory_order_acquire);
+#ifndef HALLJOY_DISABLE_MIDI
+    case Action::MidiBlockToggle:
+        return halljoy::midi::NeedsAnalog() && !g_engineUiInputPassThrough.load(std::memory_order_acquire);
+#endif
     case Action::PauseToggle:
-        return state != halljoy::pause_hotkey::State::Transition;
+        return halljoy::pause_hotkey::CanToggle(state);
     case Action::Pause:
         return state == halljoy::pause_hotkey::State::Active;
     case Action::Resume:
-        return state == halljoy::pause_hotkey::State::Paused;
+        return halljoy::pause_hotkey::CanResume(state);
     case Action::NextProfile:
     case Action::AutoProfiles:
         return !g_engineUiInputPassThrough.load(std::memory_order_acquire);
@@ -404,6 +436,13 @@ static void ShortcutDispatch(halljoy::shortcuts::Action action)
         if (g_hMainWnd) PostMessageW(g_hMainWnd, WM_APP_BLOCK_TOGGLED, 0, 0);
         return;
     }
+#ifndef HALLJOY_DISABLE_MIDI
+    if (action == Action::MidiBlockToggle)
+    {
+        if (g_hMainWnd) PostMessageW(g_hMainWnd, WM_APP_MIDI_BLOCK_TOGGLED, 0, 0);
+        return;
+    }
+#endif
     if (action == Action::NextProfile || action == Action::AutoProfiles ||
         halljoy::shortcuts::ProfileSlotIndex(action) >= 0)
     {
@@ -415,12 +454,19 @@ static void ShortcutDispatch(halljoy::shortcuts::Action action)
     if (action == Action::Pause) pauseAction = halljoy::pause_hotkey::Action::Pause;
     else if (action == Action::Resume) pauseAction = halljoy::pause_hotkey::Action::Resume;
     else if (action == Action::PauseToggle)
-        pauseAction = halljoy::pause_hotkey::state.load() == halljoy::pause_hotkey::State::Active
-            ? halljoy::pause_hotkey::Action::Pause : halljoy::pause_hotkey::Action::Resume;
+    {
+        const auto state = halljoy::pause_hotkey::state.load();
+        if (state == halljoy::pause_hotkey::State::Active) pauseAction = halljoy::pause_hotkey::Action::Pause;
+        else if (state == halljoy::pause_hotkey::State::Paused) pauseAction = halljoy::pause_hotkey::Action::Resume;
+    }
     const HWND target = halljoy::pause_hotkey::window.load();
     if (target && pauseAction != halljoy::pause_hotkey::Action::None)
-        PostMessageW(target, halljoy::pause_hotkey::Message, static_cast<WPARAM>(pauseAction),
-            static_cast<LPARAM>(halljoy::pause_hotkey::generation.load()));
+    {
+        const BOOL posted = PostMessageW(target, halljoy::pause_hotkey::Message,
+            static_cast<WPARAM>(pauseAction), static_cast<LPARAM>(halljoy::pause_hotkey::generation.load()));
+        if (pauseAction == halljoy::pause_hotkey::Action::Resume && !posted)
+            SupportLog_Event("engine.resume_shortcut_post_failed", 0, SupportLog_Win32(GetLastError()));
+    }
 }
 
 static bool NeedMouseHookNow()
@@ -431,6 +477,74 @@ static bool NeedMouseHookNow()
             Settings_GetBlockMouseInput());
 }
 
+#if defined(HALLJOY_RUST_MAPPING)
+static void RefreshRawMouseSubscription(HWND window, bool wanted, bool closing = false)
+{
+    static bool subscribed = false;
+    static bool lastWanted = false;
+    static ULONGLONG retryAt = 0;
+    if (wanted != lastWanted)
+    {
+        lastWanted = wanted;
+        retryAt = 0;
+    }
+    if (wanted == subscribed || (wanted && !window)) return;
+    if (!closing && retryAt && GetTickCount64() < retryAt) return;
+    const DWORD error = halljoy::windows_host::halljoy_raw_mouse_subscription_v1(window, wanted, &subscribed);
+    retryAt = error ? GetTickCount64() + 1000 : 0;
+    if (error)
+        SupportLog_Event("input.raw_mouse_registration", wanted, SupportLog_Win32(error));
+    else
+        halljoy::perf::Mark("app.raw_mouse.subscription", subscribed);
+}
+
+bool App_TestRawMouseSubscription()
+{
+    return halljoy::test_desktop::RunOnPrivateDesktop(L"HallJoyRawMouse", [] {
+        const HWND window = CreateWindowW(L"STATIC", L"", WS_POPUP,
+            0, 0, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) return false;
+
+        const RAWINPUTDEVICE keyboard{HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_KEYBOARD,
+            RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, window};
+        bool ok = RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)) != FALSE;
+        const auto check = [window](bool mouse) {
+            RAWINPUTDEVICE devices[4]{};
+            UINT capacity = _countof(devices);
+            const UINT count = GetRegisteredRawInputDevices(devices, &capacity, sizeof(RAWINPUTDEVICE));
+            if (count != (mouse ? 2u : 1u)) return false;
+            bool haveKeyboard = false, haveMouse = false;
+            for (UINT i = 0; i < count; ++i)
+            {
+                const auto& device = devices[i];
+                if (device.hwndTarget != window || device.usUsagePage != HID_USAGE_PAGE_GENERIC) return false;
+                // Windows may omit RIDEV_DEVNOTIFY from this readback.
+                haveKeyboard |= device.usUsage == HID_USAGE_GENERIC_KEYBOARD &&
+                    (device.dwFlags & RIDEV_INPUTSINK) != 0;
+                haveMouse |= device.usUsage == HID_USAGE_GENERIC_MOUSE && device.dwFlags == RIDEV_INPUTSINK;
+            }
+            return haveKeyboard && haveMouse == mouse;
+        };
+
+        using halljoy::windows_host::halljoy_raw_mouse_subscription_v1;
+        bool subscribed = false;
+        ok &= halljoy_raw_mouse_subscription_v1(nullptr, true, &subscribed) == ERROR_INVALID_WINDOW_HANDLE &&
+            !subscribed && check(false);
+        for (const bool wanted : {false, true, true, false, false, true, false})
+        {
+            ok &= halljoy_raw_mouse_subscription_v1(window, wanted, &subscribed) == ERROR_SUCCESS &&
+                subscribed == wanted && check(wanted);
+        }
+        halljoy_raw_mouse_subscription_v1(nullptr, false, &subscribed);
+        const RAWINPUTDEVICE removeKeyboard{HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_KEYBOARD, RIDEV_REMOVE, nullptr};
+        RegisterRawInputDevices(&removeKeyboard, 1, sizeof(removeKeyboard));
+        DestroyWindow(window);
+        std::printf("RAW_MOUSE_SUBSCRIPTION=%s\n", ok ? "PASS" : "FAIL");
+        return ok;
+    });
+}
+#endif
+
 static void RefreshLowLevelHooks()
 {
     // Keep press ownership through pause/settings changes. Installation and the
@@ -439,8 +553,14 @@ static void RefreshLowLevelHooks()
     if (hookError != g_keyboardHookError) {
         g_keyboardHookError = hookError;
         DebugLog_Write(L"[app] keyboard hook thread error=%lu", hookError);
+        SupportLog_Event("engine.resume_hook_error", 0, SupportLog_Win32(hookError));
         if (g_hPageConfig) PostMessageW(g_hPageConfig, WM_APP_BLOCK_KEYS_CHANGED, 0, 0);
     }
+
+#if defined(HALLJOY_RUST_MAPPING)
+    RefreshRawMouseSubscription(g_hMainWnd, !g_engineUiInputPassThrough.load(std::memory_order_acquire) &&
+        Settings_GetMouseToStickEnabled());
+#endif
 
     const bool wantMouse = NeedMouseHookNow();
     if (wantMouse && !g_hMouseHook)
@@ -516,6 +636,7 @@ static bool CaptureMainWindowPlacement(HWND window)
     halljoy::window_placement::Rect r{};
     bool maximized = false;
     if (!halljoy::window_placement::Capture(window, r, maximized)) return false;
+    if (g_tray.Hidden()) maximized = g_tray.RestoreMaximized();
     const int dpi = (int)WinUtil_GetSystemDpiCompat();
     const bool changed = r.x != Settings_GetMainWindowPosXPx() || r.y != Settings_GetMainWindowPosYPx() ||
         r.w != Settings_GetMainWindowWidthPx() || r.h != Settings_GetMainWindowHeightPx() ||
@@ -548,7 +669,8 @@ static void RefitMainWindow(HWND window)
     if (fit.x != normal.x || fit.y != normal.y || fit.w != normal.w || fit.h != normal.h) {
         g_windowApplying = true;
         halljoy::window_placement::Apply(window, fit,
-            IsIconic(window) ? SW_SHOWMINIMIZED : maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE, maximized);
+            g_tray.Hidden() ? SW_HIDE :
+                IsIconic(window) ? SW_SHOWMINIMIZED : maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE, maximized);
         g_windowApplying = false;
     }
     SaveMainWindowPlacement(window);
@@ -594,6 +716,62 @@ static bool RelaunchSelfImpl()
 
     HINSTANCE h = ShellExecuteW(nullptr, L"open", exePath, nullptr, workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
     return ((INT_PTR)h > 32);
+}
+
+static bool ResumeCurrentForeground()
+{
+    DWORD pid = 0;
+    if (const HWND window = GetForegroundWindow())
+        GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static void RecordResumeInputEdge(const char* channel, unsigned evidence, bool down, bool foreground)
+{
+    if (!(g_resumeInputEvidence.fetch_or(evidence, std::memory_order_relaxed) & evidence))
+        SupportLog_Event(channel, down ? 1u : 2u, SupportLog_Data(foreground));
+}
+
+static void ObservePausedResumeRawInput(HRAWINPUT handle, bool foreground)
+{
+    using namespace halljoy::shortcuts;
+    const unsigned binding = ConfiguredResumeBinding();
+    if (!Valid(binding) || !halljoy::pause_hotkey::CanResume(halljoy::pause_hotkey::state.load())) return;
+    const unsigned downBit = foreground ? ResumeRawForegroundDown : ResumeRawBackgroundDown;
+    const unsigned seen = g_resumeInputEvidence.load(std::memory_order_relaxed);
+    if ((seen & (downBit | (downBit << 1u))) == (downBit | (downBit << 1u))) return;
+
+    // Registered mouse and keyboard packets fit in RAWINPUT. Never feed this observation to the shortcut engine.
+    RAWINPUT input{};
+    UINT bytes = sizeof(input);
+    const UINT size = GetRawInputData(handle, RID_INPUT, &input, &bytes, sizeof(RAWINPUTHEADER));
+    if (size == static_cast<UINT>(-1))
+    {
+        g_resumeInputEvidence.fetch_or(ResumeRawReadFailed, std::memory_order_relaxed);
+        return;
+    }
+    if (size < sizeof(RAWINPUTHEADER) || input.header.dwType != RIM_TYPEKEYBOARD ||
+        !halljoy::raw_input::ContainsTypedPayload(size, input.header.dwSize, offsetof(RAWINPUT, data), sizeof(RAWKEYBOARD)))
+        return;
+    if (!(seen & ResumeRawActivity))
+        g_resumeInputEvidence.fetch_or(ResumeRawActivity, std::memory_order_relaxed);
+
+    const auto& key = input.data.keyboard;
+    const bool extended = (key.Flags & (RI_KEY_E0 | RI_KEY_E1)) != 0;
+    if (key.VKey == 0xFFu || IsSyntheticNumpadShift(key.MakeCode, (key.Flags & RI_KEY_E0) != 0) ||
+        HidFromKeyboardScanCode(key.MakeCode, extended, key.VKey) != Key(binding))
+        return;
+    const bool down = (key.Flags & RI_KEY_BREAK) == 0;
+    RecordResumeInputEdge("engine.resume_raw_key", down ? downBit : (downBit << 1u), down, foreground);
+}
+
+static void InputConfigWithResumeEvidence(char* text, std::size_t capacity) noexcept
+{
+    InputConfig_Summary(text, capacity);
+    const auto used = strnlen_s(text, capacity);
+    if (used < capacity)
+        _snprintf_s(text + used, capacity - used, _TRUNCATE, " resume_probe=3 resume_input_mask=%u",
+                    g_resumeInputEvidence.load(std::memory_order_relaxed));
 }
 
 static bool IsOwnForegroundWindow()
@@ -709,6 +887,17 @@ static bool EngineRuntimeUiOperationHandler(
     return false;
 }
 
+#ifndef HALLJOY_DISABLE_MIDI
+static void ObserveMidiKey(std::uint16_t hid, bool down, DWORD eventTick) noexcept
+{
+    // The Windows event time is a 32-bit uptime tick. Use the same 64-bit
+    // timeline for both input routes even if uptime crosses the wrap boundary.
+    const auto now = GetTickCount64();
+    const auto age = static_cast<DWORD>(now) - eventTick;
+    MidiOutput_ObserveDigitalKey(hid, down, now >= age ? now - age : 0);
+}
+#endif
+
 static void SeedBlockPressRoutes()
 {
     g_blockPressRoutes.Reset();
@@ -719,6 +908,9 @@ static void SeedBlockPressRoutes()
         const auto hid = HidFromKeyboardScanCode(scan & 255, (scan & 0xff00) == 0xe000, vk);
         halljoy::shortcuts::SeedDigital(hid);
         g_blockPressRoutes.SeedPassed(hid);
+#ifndef HALLJOY_DISABLE_MIDI
+        MidiOutput_ObserveDigitalKey(hid, true, GetTickCount64());
+#endif
     }
 }
 
@@ -788,12 +980,16 @@ static void UpdateInputPrivilegeWarning()
         BackendAnalogTelemetry telemetry{};
         Backend_GetAnalogTelemetry(&telemetry);
         if (telemetry.sdkInitialised && telemetry.deviceCount > 0) {
+            bool blocking = Settings_GetBlockBoundKeys();
+#ifndef HALLJOY_DISABLE_MIDI
+            blocking = blocking || static_cast<bool>(MidiOutput_BlockingProfile());
+#endif
             for (unsigned hid = 4; hid < 232; ++hid) {
                 const auto press = analogPresses.Latest(hid);
                 const auto hookTime = g_hookDigital[hid].load(std::memory_order_acquire);
                 if (hookTime > sessionStarted) detector.Digital(hid, true, hookTime);
                 detector.Sample(hid, press > sessionStarted ? press : 0, now,
-                    higher, Settings_GetBlockBoundKeys() && pid != GetCurrentProcessId());
+                    higher, blocking && pid != GetCurrentProcessId());
             }
         } else { detector.ResetSession(); sessionStarted = now; }
     }
@@ -815,6 +1011,9 @@ static LRESULT CALLBACK KeyboardBlockHookProc(int nCode, WPARAM wParam, LPARAM l
             const bool paused = g_engineUiInputPassThrough.load(std::memory_order_acquire);
             const bool injected = (k->flags & LLKHF_INJECTED) != 0;
             uint16_t hid = HidFromHookKey(k->scanCode, ext, k->vkCode);
+#ifndef HALLJOY_DISABLE_MIDI
+            if (!injected) ObserveMidiKey(hid, isDown, k->time);
+#endif
             if (isDown && !injected)
                 if (hid < g_hookDigital.size()) g_hookDigital[hid].store(GetTickCount64(), std::memory_order_release);
             Backend_NotifyKeyboardEvent(
@@ -847,21 +1046,59 @@ static LRESULT CALLBACK KeyboardBlockHookProc(int nCode, WPARAM wParam, LPARAM l
             // On the realtime side they also see analog depth of the same keys.
             // The press that issued a command (Block toggle, Pause/Resume) never
             // reaches other applications.
-            if (halljoy::shortcuts::Digital(hid, isDown))
-                return 1;
+            using halljoy::shortcuts::ResumeKeyObservation;
+            auto resume = ResumeKeyObservation::None;
+            const bool watchResume = halljoy::pause_hotkey::CanResume(halljoy::pause_hotkey::state.load());
+            if (watchResume)
+            {
+                const auto observed = g_resumeInputEvidence.load(std::memory_order_relaxed);
+                if (hid != 0 && !(observed & ResumeHookActivity))
+                    g_resumeInputEvidence.fetch_or(ResumeHookActivity, std::memory_order_relaxed);
+                if (!isDown && !(observed & ResumeHookRelease))
+                {
+                    const auto binding = halljoy::shortcuts::ConfiguredResumeBinding();
+                    if (halljoy::shortcuts::Valid(binding) && hid == halljoy::shortcuts::Key(binding))
+                        RecordResumeInputEdge("engine.resume_hook_release", ResumeHookRelease, false, ResumeCurrentForeground());
+                }
+            }
+            const bool shortcutHandled = halljoy::shortcuts::Digital(hid, isDown, watchResume ? &resume : nullptr);
+            if (resume != ResumeKeyObservation::None)
+            {
+                const bool ownWindow = ResumeCurrentForeground();
+                const unsigned result = static_cast<unsigned>(resume);
+                const unsigned bit = 1u << (result + (ownWindow ? 8u : 0u));
+                if (!(g_resumeKeyObservations.fetch_or(bit, std::memory_order_relaxed) & bit))
+                    SupportLog_Event("engine.resume_key", result, SupportLog_Data(ownWindow));
+            }
+            if (shortcutHandled) return 1;
             // Block Bound Keys applies only to physical keyboard input.
             if (!injected)
             {
                 const bool rescueShift = hid == 229 && Settings_GetBlockMouseInput() && Settings_GetMouseToStickEnabled();
-                const bool reserved =
-                    Settings_GetBlockKeysAllowAltTab() && halljoy::block_keys::IsAltOrTab(hid);
-                const bool enabled = Settings_GetBlockBoundKeys();
-                const bool bound = halljoy::block_keys::IsWindowsKeyBound(hid, Bindings_IsHidBound);
+                const bool altOrTab = halljoy::block_keys::IsAltOrTab(hid);
+                const bool gamepadReserved = altOrTab && Settings_GetBlockKeysAllowAltTab();
+                const bool gamepadBlock = Settings_GetBlockBoundKeys();
+#ifndef HALLJOY_DISABLE_MIDI
+                const auto midiBlock = MidiOutput_BlockingProfile();
+                const bool midiReserved = altOrTab && halljoy::midi::blockKeysAllowAltTab.load(std::memory_order_acquire);
+                const bool enabled = gamepadBlock || midiBlock;
+#else
+                const bool enabled = gamepadBlock;
+#endif
+                const bool bound = enabled && halljoy::block_keys::IsWindowsKeyBound(hid, [&](std::uint16_t key) {
+#ifndef HALLJOY_DISABLE_MIDI
+                    if (midiBlock && !midiReserved && halljoy::midi::IsBound(*midiBlock, key)) return true;
+#endif
+                    return gamepadBlock && !gamepadReserved && Bindings_IsGamepadHidBound(key);
+                });
                 const bool block = halljoy::block_keys::ShouldBlock(paused, enabled,
-                    IsOwnForegroundWindow(), rescueShift, reserved, bound);
+                    IsOwnForegroundWindow(), rescueShift, false, bound);
                 const bool suppressed = g_blockPressRoutes.Filter(hid, isDown, block);
-                if (bound) halljoy::input_path::Add(enabled, suppressed ?
-                    halljoy::input_path::BoundBlocked : halljoy::input_path::BoundPassed);
+#if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
+                if (halljoy::block_keys::IsWindowsKeyBound(hid, Bindings_IsHidBound))
+                    halljoy::input_path::Add(enabled, suppressed ?
+                        halljoy::input_path::BoundBlocked : halljoy::input_path::BoundPassed);
+#endif
                 if (suppressed) return 1;
             }
         }
@@ -960,8 +1197,20 @@ static void ApplyTimingSettings(HWND hMainWnd)
     SetTimer(hMainWnd, UI_TIMER_ID, uiMs, nullptr);
 }
 
+static bool g_resizeVisibilityDeduplication = false;
+static std::optional<bool> g_appliedUiVisibility;
+
+void App_EnableResizeVisibilityDeduplication(bool enabled)
+{
+    g_resizeVisibilityDeduplication = enabled;
+}
+
 static void UpdateUiVisibility(HWND hwnd, bool visible)
 {
+    // WM_SIZE arrives for every resize step, including when visibility is unchanged.
+    if (g_resizeVisibilityDeduplication && g_appliedUiVisibility == visible) return;
+    g_appliedUiVisibility = visible;
+    halljoy::perf::Scope scope("ui.page.apply_visibility", visible ? 1u : 0u);
     BackendUI_SetPreviewWindow(visible ? hwnd : nullptr);
     KeychronOnboard_MonitorVisible(visible);
     SetTimer(hwnd, UI_TIMER_ID, visible ? Settings_GetUIRefreshMs() : 100u, nullptr);
@@ -1332,13 +1581,17 @@ static bool EngineRuntimeReleaseFailedResume(void*, std::uint32_t& nativeError) 
     return true;
 }
 
+enum class ResumeSource : unsigned { Shortcut = 1, DeferredShortcut, PreviewButton, ToggleCommand, Retry, FocusedWindow };
+
 // Resume requests can be refused while the owner is busy (it finishes a
 // transaction under its state lock). A refused request is retried shortly
 // and the pause card is refreshed, so its Resume button never stays stuck.
-static void RequestEngineResume(HWND hwnd) noexcept
+static void RequestEngineResume(HWND hwnd, ResumeSource source) noexcept
 {
     using halljoy::engine_runtime::SubmitStatus;
     const auto status = halljoy::engine_runtime::EngineRuntimeOwner_RequestResume();
+    SupportLog_Event("engine.resume_request", static_cast<unsigned>(source),
+        SupportLog_Data(static_cast<unsigned>(status)));
     if (status == SubmitStatus::Queued) return;
     if (status == SubmitStatus::Rejected && !g_shutdownStarted.load(std::memory_order_acquire))
     {
@@ -1346,6 +1599,37 @@ static void RequestEngineResume(HWND hwnd) noexcept
         SetTimer(hwnd, ENGINE_RESUME_RETRY_TIMER_ID, 250, nullptr);
     }
     KeyboardUI_OnEngineStateChanged();
+}
+
+static bool HandleResumeWindowKey(const MSG& msg, HWND main)
+{
+    const bool down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+    if (!down && msg.message != WM_KEYUP && msg.message != WM_SYSKEYUP) return false;
+    using halljoy::pause_hotkey::State;
+    const auto state = halljoy::pause_hotkey::state.load();
+    if (!halljoy::pause_hotkey::CanResume(state)) return false;
+    using namespace halljoy::shortcuts;
+    const unsigned binding = ConfiguredResumeBinding();
+    if (!binding || !Valid(binding)) return false;
+    const auto flags = static_cast<unsigned>(msg.lParam);
+    const auto hid = HidFromHookKey((flags >> 16u) & 0xFFu, (flags & (1u << 24u)) != 0,
+                                  static_cast<DWORD>(msg.wParam));
+    if (hid != Key(binding)) return false;
+    RecordResumeInputEdge("engine.resume_window_key", down ? ResumeWindowDown : (ResumeWindowDown << 1u),
+                          down, ResumeCurrentForeground());
+    if (!down || state != State::Paused || !main || GetForegroundWindow() != main ||
+        GetAncestor(msg.hwnd, GA_ROOT) != main || g_shutdownStarted.load(std::memory_order_acquire)) return false;
+
+    const auto snapshot = halljoy::engine_runtime::EngineRuntimeOwner_Snapshot();
+    if (snapshot.state != halljoy::runtime_command::State::Paused ||
+        !AcceptFocusedResume(hid, (flags & (1u << 30u)) != 0, [](unsigned modifier) {
+            constexpr int keys[] = {VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN,
+                                    VK_RCONTROL, VK_RSHIFT, VK_RMENU, VK_RWIN};
+            return (GetKeyState(keys[modifier - 224u]) & 0x8000) != 0;
+        })) return false;
+    if (!g_shortcutResume.Request(snapshot)) return false;
+    RequestEngineResume(main, ResumeSource::FocusedWindow);
+    return true;
 }
 
 int App_EngineStartFailure() noexcept
@@ -1372,12 +1656,19 @@ static void EngineRuntimeStateChanged(void* context) noexcept
     }
     halljoy::pause_hotkey::window.store(static_cast<HWND>(context));
     halljoy::pause_hotkey::generation.store(state.commandGeneration);
-    halljoy::pause_hotkey::state.store(state.state==halljoy::runtime_command::State::Active ? halljoy::pause_hotkey::State::Active :
-        state.state==halljoy::runtime_command::State::Paused ? halljoy::pause_hotkey::State::Paused : halljoy::pause_hotkey::State::Transition);
-    // Analog readers are stopped while paused. A last "held" sample must not
-    // hide the next ordinary press, e.g. the Resume key.
+    if (state.state == halljoy::runtime_command::State::PauseRequested)
+    {
+        g_resumeKeyObservations.store(0, std::memory_order_relaxed);
+        g_resumeInputEvidence.store(0, std::memory_order_relaxed);
+    }
+    // Clear the final analog state before accepting shortcuts as fully paused.
     if (state.state == halljoy::runtime_command::State::Paused)
+    {
         halljoy::shortcuts::ResetAnalog();
+        const auto binding = halljoy::shortcuts::ResumeBinding(halljoy::shortcuts::CurrentBindings());
+        SupportLog_Event("engine.resume_shortcut_armed", halljoy::shortcuts::Valid(binding));
+    }
+    halljoy::pause_hotkey::state.store(halljoy::pause_hotkey::FromRuntimeState(state.state));
     SupportLog_Event("engine.state", static_cast<unsigned>(state.state),SupportLog_Win32(state.lastNativeError));
     if (state.state == halljoy::runtime_command::State::PauseFaulted)
         SupportLog_ReportFailure("engine.fault", state.lastNativeError);
@@ -1442,6 +1733,9 @@ static void AppShutdownNoThrow(HWND hwnd) noexcept
         KillTimer(hwnd, WINDOW_REFIT_TIMER_ID);
     }
     g_keyboardHookThread.Stop();
+#if defined(HALLJOY_RUST_MAPPING)
+    RefreshRawMouseSubscription(nullptr, false, true);
+#endif
     if (g_hMouseHook)
     {
         UnhookWindowsHookEx(g_hMouseHook);
@@ -1551,7 +1845,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (g_hPageInputOverlay) PostMessageW(g_hPageInputOverlay, WM_APP_OVERLAY_STATE_CHANGED, 0, 0);
                 if (!ok) {
                     g_tray.Restore();
-                    const std::wstring error = L"Input Overlay could not complete the action.\n\n" + OverlayServer_GetLastError();
+                    const auto detail = OverlayServer_GetLastError();
+                    const auto error = UiCompose(L"Input Overlay could not complete the action.\n\n{0}", {UiText(detail.c_str())});
                     MessageBoxW(hwnd, error.c_str(), L"HallJoy", MB_OK | MB_ICONWARNING);
                 }
             }
@@ -1623,27 +1918,32 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         // Receive digital keyboard state independently of game-input hooks.
         bool rawInputRegistered = false;
-        RAWINPUTDEVICE rid[2]{};
-        rid[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
-        rid[0].usUsage = HID_USAGE_GENERIC_MOUSE;
-        rid[0].dwFlags = RIDEV_INPUTSINK;
-        rid[0].hwndTarget = hwnd;
-        rid[1].usUsagePage = HID_USAGE_PAGE_GENERIC;
-        rid[1].usUsage = HID_USAGE_GENERIC_KEYBOARD;
-        rid[1].dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
-        rid[1].hwndTarget = hwnd;
-        if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE)))
-            DebugLog_Write(L"[app] RegisterRawInputDevices(mouse+keyboard) failed err=%lu", GetLastError());
+        const RAWINPUTDEVICE devices[] = {
+#if !defined(HALLJOY_RUST_MAPPING)
+            {HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_MOUSE, RIDEV_INPUTSINK, hwnd},
+#endif
+            {HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_KEYBOARD, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd},
+        };
+        if (!RegisterRawInputDevices(devices, _countof(devices), sizeof(RAWINPUTDEVICE)))
+        {
+            const DWORD error = GetLastError();
+            DebugLog_Write(L"[app] RegisterRawInputDevices startup failed err=%lu", error);
+            SupportLog_Event("engine.resume_raw_registration", 0, SupportLog_Win32(error));
+        }
         else
         {
             rawInputRegistered = true;
+            SupportLog_Event("engine.resume_raw_registration", 1);
 #if defined(HALLJOY_AULA_HERO84HE_DIAGNOSTIC) || defined(HALLJOY_DRUNKDEER_DIAGNOSTIC) || defined(HALLJOY_TITAN68_TURBO_DIAGNOSTIC)
-            DebugLog_Write(L"[app] raw mouse and diagnostic keyboard input registered");
+            DebugLog_Write(L"[app] raw diagnostic keyboard input registered");
 #else
-            DebugLog_Write(L"[app] raw mouse and keyboard preview input registered");
+            DebugLog_Write(L"[app] raw keyboard preview input registered");
 #endif
         }
 
+#if defined(HALLJOY_RUST_MAPPING)
+        RefreshRawMouseSubscription(hwnd, Settings_GetMouseToStickEnabled());
+#endif
         g_rawInputRegistered.store(rawInputRegistered, std::memory_order_release);
         halljoy::redsquare_probe::SetRawInputAvailable(rawInputRegistered);
 #if defined(HALLJOY_AULA_HERO84HE_DIAGNOSTIC)
@@ -1672,7 +1972,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (!g_hPageMain)
         {
             DebugLog_Write(L"[app] KeyboardUI_CreatePage failed");
-            MessageBoxW(hwnd, L"Failed to create main UI page.", L"Error", MB_ICONERROR);
+            MessageBoxW(hwnd, UiText(L"Failed to create main UI page."), UiText(L"Error"), MB_ICONERROR);
             return -1; // abort window creation
         }
 
@@ -1694,11 +1994,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_ENTERSIZEMOVE:
         g_windowMoving = true;
+        if (g_hPageMain) SendMessageW(g_hPageMain, WM_ENTERSIZEMOVE, 0, 0);
         KillTimer(hwnd, WINDOW_SAVE_TIMER_ID);
         return 0;
     case WM_EXITSIZEMOVE:
         g_windowMoving = false;
-        SaveMainWindowPlacement(hwnd);
+        if (g_hPageMain) SendMessageW(g_hPageMain, WM_EXITSIZEMOVE, 0, 0);
+        // Keep settings file I/O out of the system move/size loop.
+        if (g_windowPlacementReady)
+            SetTimer(hwnd, WINDOW_SAVE_TIMER_ID, WINDOW_SAVE_DELAY_MS, nullptr);
         return 0;
     case WM_DISPLAYCHANGE:
         if (g_windowPlacementReady) SetTimer(hwnd, WINDOW_REFIT_TIMER_ID, 350, nullptr);
@@ -1716,14 +2020,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_MOVE:
         if (g_windowPlacementReady && !g_windowMoving && !g_windowApplying)
-            SetTimer(hwnd, WINDOW_SAVE_TIMER_ID, 350, nullptr);
+            SetTimer(hwnd, WINDOW_SAVE_TIMER_ID, WINDOW_SAVE_DELAY_MS, nullptr);
         break;
     case WM_SIZE:
+    {
+        halljoy::perf::Scope resize("ui.page.resize_dispatch");
         UpdateUiVisibility(hwnd, wParam != SIZE_MINIMIZED && IsWindowVisible(hwnd));
         if (wParam != SIZE_MINIMIZED) ResizeChildren(hwnd);
         if (g_windowPlacementReady && !g_windowMoving && !g_windowApplying)
-            SetTimer(hwnd, WINDOW_SAVE_TIMER_ID, 350, nullptr);
+            SetTimer(hwnd, WINDOW_SAVE_TIMER_ID, WINDOW_SAVE_DELAY_MS, nullptr);
         return 0;
+    }
 
     case WM_SHOWWINDOW:
         UpdateUiVisibility(hwnd, wParam != 0 && !IsIconic(hwnd));
@@ -1736,7 +2043,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         SharkDiagnostic_ObserveRawInput((HRAWINPUT)lParam);
         if (g_engineUiInputPassThrough.load(std::memory_order_acquire) ||
             !Backend_IsRuntimeAdmissionOpen())
+        {
+            const bool foreground = GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT;
+            ObservePausedResumeRawInput(reinterpret_cast<HRAWINPUT>(lParam), foreground);
+            if (foreground) DefWindowProcW(hwnd, msg, wParam, lParam);
             return 0;
+        }
         UINT sz = 0;
         if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER)) != 0 ||
             sz == 0 || sz > kMaxRawInputPacketBytes)
@@ -1745,10 +2057,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         static thread_local std::vector<BYTE> s_rawInputBuf;
         if (s_rawInputBuf.size() < sz)
             s_rawInputBuf.resize(sz);
-        if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, s_rawInputBuf.data(), &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1)
+        const UINT copied = GetRawInputData((HRAWINPUT)lParam, RID_INPUT, s_rawInputBuf.data(), &sz,
+            sizeof(RAWINPUTHEADER));
+        if (copied == static_cast<UINT>(-1) || copied < sizeof(RAWINPUTHEADER) ||
+            copied > s_rawInputBuf.size())
             return 0;
-
-        if (sz < sizeof(RAWINPUTHEADER)) return 0;
+        sz = copied;
         RAWINPUT* ri = (RAWINPUT*)s_rawInputBuf.data();
         if (ri->header.dwType == RIM_TYPEMOUSE)
         {
@@ -1780,13 +2094,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 const bool extended = (rk.Flags & (RI_KEY_E0 | RI_KEY_E1)) != 0;
                 const bool isDown = (rk.Flags & RI_KEY_BREAK) == 0;
                 const uint16_t hid = HidFromKeyboardScanCode(rk.MakeCode, extended, rk.VKey);
+#ifndef HALLJOY_DISABLE_MIDI
+                // Raw keyboard edges reach the main window independently of its
+                // keyboard message filter and also cover a missed hook event.
+                if (ri->header.hDevice) ObserveMidiKey(hid, isDown, static_cast<DWORD>(GetMessageTime()));
+#endif
                 halljoy::redsquare_probe::ObserveRawKeyboard(ri->header.hDevice, hid, isDown);
                 LogitechRapid_ObserveRawKey(ri->header.hDevice, hid, isDown);
                 MelGeekMade68Air_ObserveRawKey(ri->header.hDevice, hid, isDown);
                 RongYuanStream_ObserveRawKey(ri->header.hDevice, hid, isDown);
+                AulaF75_ObserveRawKey(ri->header.hDevice, hid, isDown);
                 InputTrace_OsKey(reinterpret_cast<std::uintptr_t>(ri->header.hDevice), hid, isDown);
-                if (isDown)
-                    halljoy::input_privilege::detector.Digital(hid, false, GetTickCount64());
+                if (isDown) {
+                    const auto now=GetTickCount64();
+                    NativeLayoutDevices_ObserveNuPhyKey(reinterpret_cast<std::uintptr_t>(ri->header.hDevice),hid,now);
+                    halljoy::input_privilege::detector.Digital(hid, false, now);
+                }
                 // Preview observes physical identity before Num Lock/VK aliases
                 // and independently of gameplay admission or optional hooks.
                 try
@@ -1842,8 +2165,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             halljoy::redsquare_probe::RawKeyboardRemoved(changed);
         Mini60Diagnostic_DeviceChanged(changed);
         SharkDiagnostic_DeviceChanged(changed);
-        if (wParam == GIDC_REMOVAL)
+        if (wParam == GIDC_REMOVAL) {
             halljoy::digital_keyboard::state.Remove(reinterpret_cast<std::uintptr_t>(changed));
+#ifndef HALLJOY_DISABLE_MIDI
+            MidiOutput_ReleaseDigitalControls(GetTickCount64());
+#endif
+        }
 #if defined(HALLJOY_MAD68PR_NATIVE)
 #if defined(HALLJOY_DRUNKDEER_DIAGNOSTIC)
         DrunkDeerDiagnostic_RecordRawDeviceChange(
@@ -1902,7 +2229,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 halljoy::engine_runtime::EngineRuntimeOwner_Snapshot().state == halljoy::runtime_command::State::Paused)
             {
                 SupportLog_Event("engine.resume_retry", g_resumeRetryAttempts);
-                RequestEngineResume(hwnd);
+                RequestEngineResume(hwnd, ResumeSource::Retry);
             }
             KeyboardUI_OnEngineStateChanged();
             return 0;
@@ -2041,6 +2368,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
 
+#ifndef HALLJOY_DISABLE_MIDI
+    case WM_APP_MIDI_BLOCK_TOGGLED:
+        if (halljoy::midi::NeedsAnalog() && !g_engineUiInputPassThrough.load(std::memory_order_acquire)) {
+            halljoy::midi::Edit([](auto& midi) { midi.blockBoundKeys = !midi.blockBoundKeys; });
+            GlobalProfiles_SetDirty(true);
+            RequestSettingsSave(hwnd);
+        }
+        return 0;
+#endif
+
     case WM_APP_PROFILE_SHORTCUT:
         halljoy::profiles::service::OnShortcut(static_cast<halljoy::shortcuts::Action>(wParam));
         return 0;
@@ -2075,7 +2412,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_APP_ENGINE_RUNTIME_STATE_CHANGED:
     {
-        const auto state = halljoy::engine_runtime::EngineRuntimeOwner_Snapshot().state;
+        const auto snapshot = halljoy::engine_runtime::EngineRuntimeOwner_Snapshot();
+        const auto state = snapshot.state;
+        const bool resumeAfterPause = g_shortcutResume.TakeWhenPaused(snapshot);
         if (g_k4TakeoverPausing &&
             (state == halljoy::runtime_command::State::Paused || state == halljoy::runtime_command::State::PauseFaulted))
         {
@@ -2094,6 +2433,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_resumeWanted.store(false, std::memory_order_release);
             g_resumeRetryAttempts = 0;
             KillTimer(hwnd, ENGINE_RESUME_RETRY_TIMER_ID);
+#if defined(HALLJOY_RUST_MAPPING)
+            Backend_NotifyDeviceChange(); // Recover notifications before runtime admission opened.
+#endif
         }
         else if (state == halljoy::runtime_command::State::Paused &&
             g_resumeWanted.load(std::memory_order_acquire) &&
@@ -2102,6 +2444,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         {
             SetTimer(hwnd, ENGINE_RESUME_RETRY_TIMER_ID, kResumeRetryDelaysMs[g_resumeRetryAttempts++], nullptr);
         }
+        if (resumeAfterPause && !g_shutdownStarted.load(std::memory_order_acquire))
+            RequestEngineResume(hwnd, ResumeSource::DeferredShortcut);
         KeyboardUI_OnEngineStateChanged();
         if (state == halljoy::runtime_command::State::Active && KeychronOnboard_NeedsTakeover())
             SetTimer(hwnd, K4_TAKEOVER_TIMER_ID, 700, nullptr);
@@ -2115,7 +2459,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_APP + 363: // Preview Resume is one-way: delayed/double clicks cannot pause again.
-        RequestEngineResume(hwnd);
+        RequestEngineResume(hwnd, ResumeSource::PreviewButton);
         return 0;
 
     case halljoy::pause_hotkey::Message:
@@ -2123,13 +2467,20 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         using halljoy::pause_hotkey::Action;
         if(g_shutdownStarted.load(std::memory_order_acquire)) return 0;
         const auto snapshot=halljoy::engine_runtime::EngineRuntimeOwner_Snapshot();
-        if(snapshot.commandGeneration!=static_cast<std::uint64_t>(lParam) || halljoy::shortcuts::Capturing()) return 0;
+        const bool stale = snapshot.commandGeneration != static_cast<std::uint64_t>(lParam);
+        if (stale || halljoy::shortcuts::Capturing())
+        {
+            if (wParam == static_cast<WPARAM>(Action::Resume))
+                SupportLog_Event("engine.resume_shortcut_ignored", stale ? 1u : 2u);
+            return 0;
+        }
         const auto current=snapshot.state;
         if(wParam==static_cast<WPARAM>(Action::Pause) && current==halljoy::runtime_command::State::Active) {
             g_enginePauseWasExplicit.store(true,std::memory_order_release);
             (void)halljoy::engine_runtime::EngineRuntimeOwner_RequestPause();
-        } else if(wParam==static_cast<WPARAM>(Action::Resume) && current==halljoy::runtime_command::State::Paused) {
-            RequestEngineResume(hwnd);
+        } else if (wParam == static_cast<WPARAM>(Action::Resume)) {
+            if (g_shortcutResume.Request(snapshot)) RequestEngineResume(hwnd, ResumeSource::Shortcut);
+            else SupportLog_Event("engine.resume_shortcut_ui_state", static_cast<unsigned>(current));
         }
         return 0;
     }
@@ -2144,7 +2495,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         else if (snapshot.state == halljoy::runtime_command::State::Paused)
         {
-            RequestEngineResume(hwnd);
+            RequestEngineResume(hwnd, ResumeSource::ToggleCommand);
         }
         return 0;
     }
@@ -2155,7 +2506,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (Settings_GetCloseToTray() && !g_relaunchAfterExit.load(std::memory_order_acquire)) {
             SaveMainWindowPlacement(hwnd);
             if (!g_tray.Hide()) MessageBoxW(hwnd,
-                L"The system tray is unavailable. HallJoy will stay open.", L"HallJoy", MB_OK | MB_ICONWARNING);
+                UiText(L"The system tray is unavailable. HallJoy will stay open."), L"HallJoy", MB_OK | MB_ICONWARNING);
             return 0;
         }
         StabilityTrace_WriteCritical(L"INFO", L"app", L"window.close",
@@ -2189,7 +2540,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-int App_Run(HINSTANCE hInst, int nCmdShow)
+int App_Run(HINSTANCE hInst, int nCmdShow, bool windowsStartup)
 {
     App_ParseCommandLine();
 
@@ -2206,9 +2557,9 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
             return 1;
 #endif
         MessageBoxW(nullptr,
-            L"HallJoy could not prepare its writable data folder or safely migrate existing settings.\n\n"
-            L"No legacy files were deleted. Check folder permissions and try again.",
-            L"HallJoy storage error",
+            UiText(L"HallJoy could not prepare its writable data folder or safely migrate existing settings.\n\n"
+            L"No legacy files were deleted. Check folder permissions and try again."),
+            UiText(L"HallJoy storage error"),
             MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -2242,9 +2593,9 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
         if (factoryReset.rollbackComplete)
         {
             MessageBoxW(nullptr,
-                L"HallJoy could not safely reset its settings. No partial reset was accepted.\n\n"
-                L"Your original files were restored. Check folder permissions and try again.",
-                L"HallJoy factory reset",
+                UiText(L"HallJoy could not safely reset its settings. No partial reset was accepted.\n\n"
+                L"Your original files were restored. Check folder permissions and try again."),
+                UiText(L"HallJoy factory reset"),
                 MB_ICONERROR | MB_OK);
         }
         else
@@ -2253,7 +2604,7 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
                 L"HallJoy stopped the reset, but Windows also prevented a complete automatic rollback.\n\n"
                 L"Do not remove any files. Check this recovery folder and the HallJoy logs:\n";
             message += factoryReset.backupRoot.empty() ? AppPaths_DataRoot() : factoryReset.backupRoot;
-            MessageBoxW(nullptr, message.c_str(), L"HallJoy factory reset recovery required",
+            MessageBoxW(nullptr, message.c_str(), UiText(L"HallJoy factory reset recovery required"),
                 MB_ICONERROR | MB_OK);
         }
         return 1;
@@ -2296,16 +2647,20 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
     }
 #endif
 
-    // Real UI run from here on (test modes returned above): the first D3D
-    // device and DirectWrite fonts load in parallel with settings, profiles
-    // and window creation instead of blocking the first UI frame.
-    halljoy::keyboard_canvas::WarmUpAsync();
+    // Real UI runs warm D3D/fonts in parallel with profile initialization.
+    // A file-only profile probe below must not create even a hidden warm-up
+    // window or initialize graphics/third-party window hooks.
+    bool fileOnlyProfileStartup = false;
+#if defined(HALLJOY_ANALOG_SIMULATOR)
+    fileOnlyProfileStartup = wcsstr(GetCommandLineW(), L"--halljoy-test-profile-startup-only") != nullptr;
+#endif
+    if (!fileOnlyProfileStartup) halljoy::keyboard_canvas::WarmUpAsync();
     const auto profileStart = halljoy::perf::Now();
     const auto startupProfile = GlobalProfiles_InitializeStartup();
     halljoy::perf::Span("app.profiles_startup", 0, profileStart);
     if (startupProfile.firstRun) KeyboardLayout_ArmFirstRunSelection();
     g_profileReadyForAutosave = startupProfile.writable;
-    SupportLog_SetInputConfigProvider(InputConfig_Summary);
+    SupportLog_SetInputConfigProvider(InputConfigWithResumeEvidence);
 #if defined(HALLJOY_ANALOG_SIMULATOR)
     if (wcsstr(GetCommandLineW(), L"--halljoy-test-profile-startup-only")) {
         g_profileReadyForAutosave = false;
@@ -2386,7 +2741,7 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
         0,
         wc.lpszClassName,
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
-        L"HallJoy - Input path diagnostic (automatic logging)",
+        UiText(L"HallJoy - Input path diagnostic (automatic logging)"),
 #else
         L"HallJoy",
 #endif
@@ -2400,6 +2755,7 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
     g_hMainWnd = hwnd;
     halljoy::redsquare_probe::BindWindow(hwnd);
     BackendUI_SetPreviewWindow(hwnd);
+    g_appliedUiVisibility.reset();
     Na87Diagnostic_Start();
 #if !defined(HALLJOY_ATTACKSHARK_NATIVE)
     SharkDiagnostic_Start();
@@ -2427,35 +2783,39 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
     DebugLog_Write(L"[app] ShowWindow begin");
     const bool startMinimized = g_cmdStartMinimized || nCmdShow == SW_SHOWMINIMIZED || nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINNOACTIVE;
     const bool startMaximized = Settings_GetMainWindowMaximized() || nCmdShow == SW_SHOWMAXIMIZED;
-    const UINT showCmd = startMinimized ? SW_SHOWMINIMIZED : startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-    if (!startMinimized) {
+    const bool startInTray = windowsStartup && Settings_GetMinimizeToTray() && g_tray.Hide(startMaximized);
+    const UINT showCmd = startInTray ? SW_HIDE :
+        startMinimized ? SW_SHOWMINIMIZED : startMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    if (!startMinimized && !startInTray) {
         halljoy::perf::Scope waitScope("app.wait_canvas_warmup");
         // The engine's UI bridge (posted to this window) keeps being served,
         // so engine readiness does not wait for the first visible frame.
         halljoy::keyboard_canvas::WaitForWarmUp(500, hwnd, WM_APP_ENGINE_RUNTIME_UI_OPERATION);
     }
     if (!halljoy::window_placement::Apply(hwnd, initial, showCmd, startMaximized)) ShowWindow(hwnd, showCmd);
+    if (g_resizeVisibilityDeduplication)
+        UpdateUiVisibility(hwnd, IsWindowVisible(hwnd) && !IsIconic(hwnd));
     g_windowPlacementReady = true;
-    halljoy::perf::Mark("app.window_shown");
+    halljoy::perf::Mark(startInTray ? "app.window_hidden" : "app.window_shown");
     DebugLog_Write(L"[app] ShowWindow done");
 #if !defined(HALLJOY_ANALOG_SIMULATOR)
     if (startupProfile.recovered || !startupProfile.writable) {
         std::wstring message = startupProfile.writable
-            ? L"HallJoy recovered the settings it could read and reset any unavailable data.\n\n"
-              L"Please check your bindings before playing. Other saved profiles and layouts were not removed."
-            : L"HallJoy is running, but Windows prevented safe recovery or saving.\n\n"
-              L"Your existing files were not replaced without a backup. Changes in this session will not be saved.";
-        if (!startupProfile.backupPath.empty()) message += L"\n\nRecovery files:\n" + startupProfile.backupPath;
-        MessageBoxW(hwnd, message.c_str(), L"HallJoy settings recovery", MB_OK | MB_ICONINFORMATION);
+            ? UiText(L"HallJoy recovered the settings it could read and reset any unavailable data.\n\n"
+              L"Please check your bindings before playing. Other saved profiles and layouts were not removed.")
+            : UiText(L"HallJoy is running, but Windows prevented safe recovery or saving.\n\n"
+              L"Your existing files were not replaced without a backup. Changes in this session will not be saved.");
+        if (!startupProfile.backupPath.empty()) message = UiCompose(L"{0}\n\nRecovery files:\n{1}", {message, startupProfile.backupPath});
+        MessageBoxW(hwnd, message.c_str(), UiText(L"HallJoy settings recovery"), MB_OK | MB_ICONINFORMATION);
     }
 #endif
 
     if (factoryReset.status == FactoryResetApplyStatus::Applied)
     {
-        std::wstring message =
-            L"All HallJoy settings were reset to defaults.\n\nYour previous settings were backed up to:\n";
-        message += factoryReset.backupRoot;
-        MessageBoxW(hwnd, message.c_str(), L"HallJoy factory reset", MB_ICONINFORMATION | MB_OK);
+        const auto message = UiCompose(
+            L"All HallJoy settings were reset to defaults.\n\nYour previous settings were backed up to:\n{0}",
+            {factoryReset.backupRoot});
+        MessageBoxW(hwnd, message.c_str(), UiText(L"HallJoy factory reset"), MB_ICONINFORMATION | MB_OK);
     }
 
     DebugLog_Write(L"[app] RefreshLowLevelHooks begin");
@@ -2483,9 +2843,9 @@ int App_Run(HINSTANCE hInst, int nCmdShow)
             L"ui: dispatch message 0x%04X wparam=0x%llX",
             (unsigned)msg.message,
             (unsigned long long)msg.wParam);
-        // UI-only gate: low-level digital input and user-defined bindings have
-        // already been processed independently. No keyboard message reaches a
-        // main-window button, slider, tab, combo or implicit profile shortcut.
+        // Recover the configured Resume shortcut before filtering keyboard
+        // messages to the main controls. The hook normally consumes this key.
+        if (HandleResumeWindowKey(msg, hwnd)) continue;
         if (!halljoy::main_input::Allow(msg,hwnd)) continue;
         TranslateMessage(&msg);
         const auto dispatchStart = halljoy::perf::Enabled() ? halljoy::perf::Now() : 0;

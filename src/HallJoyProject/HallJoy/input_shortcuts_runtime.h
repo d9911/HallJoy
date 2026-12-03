@@ -40,6 +40,9 @@ inline Bindings CurrentBindings() noexcept {
     Bindings b{};
     for (unsigned i = 0; i < profileBindings.size(); ++i) b[4 + i] = profileBindings[i].load();
     b[0] = Settings_GetBlockKeysHotkey();
+#ifndef HALLJOY_DISABLE_MIDI
+    b[BindingIndex(Action::MidiBlockToggle)] = halljoy::midi::blockKeysShortcut.load(std::memory_order_acquire);
+#endif
     if (Settings_GetPauseSeparate()) {
         b[2] = Settings_GetPauseShortcut(1);
         b[3] = Settings_GetPauseShortcut(2);
@@ -64,20 +67,54 @@ inline void Finish(const Fired& fired, unsigned captureResult) noexcept {
 }
 }
 
+inline unsigned ResumeBinding(const Bindings& bindings) noexcept {
+    return bindings[3] ? bindings[3] : bindings[1];
+}
+
+inline unsigned ConfiguredResumeBinding() noexcept {
+    const bool separate = Settings_GetPauseSeparate();
+    return Settings_GetPauseShortcut(separate ? 2u : 0u);
+}
+
 // Keyboard hook: returns true when the digital event must be swallowed.
-inline bool Digital(unsigned hid, bool down) noexcept {
+inline bool Digital(unsigned hid, bool down, ResumeKeyObservation* resume = nullptr) noexcept {
     const Bindings bindings = CurrentBindings();
+    const unsigned resumeBinding = ResumeBinding(bindings);
+    const bool observeResume = resume && down && Valid(resumeBinding) && hid == Key(resumeBinding);
+    if (resume) *resume = ResumeKeyObservation::None;
     detail::Fired fired;
     bool swallow = false;
     unsigned captureResult = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
+        if (observeResume) {
+            const auto action = bindings[3] ? Action::Resume : Action::PauseToggle;
+            *resume = engine.InspectResumeKey(resumeBinding, detail::Applicable(action), detail::IsBound);
+        }
         swallow = engine.Digital(hid, down, bindings, detail::Applicable, detail::IsBound,
             [&](Action a) { if (fired.count < 4) fired.actions[fired.count++] = a; });
         captureResult = engine.TakeCapture();
     }
+    if (observeResume) {
+        for (unsigned i = 0; i < fired.count; ++i)
+            if (fired.actions[i] == Action::Resume || fired.actions[i] == Action::PauseToggle)
+                *resume = ResumeKeyObservation::Matched;
+    }
     detail::Finish(fired, captureResult);
     return swallow;
+}
+
+// The window queue only recovers an explicit Resume or the shared toggle.
+// Use the queue's modifier state because the hook may have missed it too.
+template <class IsHeld>
+inline bool AcceptFocusedResume(unsigned hid, bool repeated, IsHeld&& isHeld) noexcept {
+    if (repeated) return false;
+    const auto bindings = CurrentBindings();
+    const auto action = bindings[3] ? Action::Resume : Action::PauseToggle;
+    const auto binding = ResumeBinding(bindings);
+    if (!binding || Key(binding) != hid || !detail::Applicable(action)) return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    return engine.LatchFocusedResume(binding, hid, isHeld, detail::IsBound);
 }
 
 // Realtime path: samples only the keys the current bindings (or an active
@@ -88,10 +125,15 @@ inline void Analog(ReadMilli&& readMilli) noexcept {
     std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     detail::Fired fired;
+#if defined(HALLJOY_RUST_MAPPING)
+    engine.PollAnalog(bindings, detail::Applicable, detail::IsBound, readMilli,
+        [&](Action a) { if (fired.count < 4) fired.actions[fired.count++] = a; });
+#else
     engine.ForEachAnalogKey(bindings, [&](unsigned hid) {
         engine.Analog(hid, static_cast<unsigned>(readMilli(hid)), bindings, detail::Applicable, detail::IsBound,
             [&](Action a) { if (fired.count < 4) fired.actions[fired.count++] = a; });
     });
+#endif
     const unsigned captureResult = engine.TakeCapture();
     lock.unlock();
     detail::Finish(fired, captureResult);

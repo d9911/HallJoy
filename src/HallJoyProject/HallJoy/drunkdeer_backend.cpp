@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -137,6 +138,7 @@ HANDLE g_activeHandle = INVALID_HANDLE_VALUE;
 drunkdeer::Payload g_payloadSnapshot{};
 std::uint64_t g_payloadSnapshotGeneration = 0;
 std::uint64_t g_payloadSnapshotMs = 0;
+halljoy::observation::Source g_observation;
 std::array<std::atomic<std::uint16_t>, halljoy::keycode::kCount> g_milli{};
 std::array<std::atomic<std::uint8_t>, halljoy::keycode::kCount> g_owned{};
 std::atomic<std::uint16_t> g_productId{ 0 };
@@ -624,6 +626,7 @@ bool EnsureClaim(const Candidate& candidate, Proof* proof)
 
 bool NeutralizeValues()
 {
+    g_observation.Clear();
     bool changed = false;
     for (auto& value : g_milli)
         if (value.exchange(0, std::memory_order_relaxed)) changed = true;
@@ -736,6 +739,7 @@ void ProcessMatrix(const drunkdeer::Matrix& matrix,
             const auto milli = drunkdeer::ToMilli(raw);
             const auto oldMilli = g_milli[code].exchange(milli,
                 std::memory_order_relaxed);
+            g_observation.Publish(code,code,milli,oldMilli);
             if (oldMilli != milli) changedForRealtime = true;
         }
         previous[position] = raw;
@@ -1284,7 +1288,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out)
         ? static_cast<std::uint32_t>(std::min<std::uint64_t>(now - last,
             0xffffffffull)) : 0;
     _snwprintf_s(out->status, _countof(out->status), _TRUNCATE,
-        L"DrunkDeer native diagnostic, PID %04X, raw 6x21, full static map incl Fn/Menu",
+        UiText(L"DrunkDeer native diagnostic, PID %04X, raw 6x21, full static map incl Fn/Menu"),
         g_productId.load());
 }
 
@@ -1374,7 +1378,7 @@ const NativeAnalogBackendDescriptor& DrunkDeer_GetNativeBackendDescriptor()
         &Owns,
         &Get,
         &Telemetry,
-    };
+     nullptr, +[](halljoy::observation::Sink sink) { g_observation.Visit(sink,&Owns,&Get); }};
     return descriptor;
 }
 

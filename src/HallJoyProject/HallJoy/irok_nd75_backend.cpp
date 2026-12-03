@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -93,6 +94,7 @@ std::atomic<bool> g_present{ false }, g_connected{ false };
 std::mutex g_serviceMutex, g_handleMutex, g_signalMutex;
 HANDLE g_thread = nullptr, g_wake = nullptr;
 HANDLE g_activeHandle = INVALID_HANDLE_VALUE;
+halljoy::observation::Source g_observation;
 std::array<std::atomic<std::uint16_t>, 256> g_milli{};
 std::array<std::atomic<std::uint8_t>, 256> g_owned{};
 std::atomic<std::uint32_t> g_inputBytes{ 0 }, g_outputBytes{ 0 };
@@ -471,6 +473,7 @@ bool EnsureClaim(const Candidate& candidate, Proof* proof)
 
 void Clear()
 {
+    g_observation.Clear();
     bool changed = false;
     for (auto& value : g_milli)
         if (value.exchange(0, std::memory_order_relaxed)) changed = true;
@@ -499,6 +502,7 @@ void Publish(const irok_nd75::LiveEvent& event, const Proof& proof,
         return;
     }
     const auto old = g_milli[hid].exchange(milli, std::memory_order_relaxed);
+    g_observation.Publish(hid,hid,milli,old);
     if ((old == 0) != (milli == 0))
     {
         if (milli) g_active.fetch_add(1, std::memory_order_relaxed);
@@ -921,7 +925,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out)
         ? static_cast<std::uint32_t>(std::min<std::uint64_t>(now - last,
             0xffffffffull)) : 0;
     _snwprintf_s(out->status, _countof(out->status), _TRUNCATE,
-        L"IROK ND75 M484 experimental, 81 mapped, raw 0..40, range_errors=%llu",
+        UiText(L"IROK ND75 M484 experimental, 81 mapped, raw 0..40, range_errors=%llu"),
         static_cast<unsigned long long>(g_outOfRange.load()));
 }
 }
@@ -947,6 +951,6 @@ const NativeAnalogBackendDescriptor& IrokNd75_GetNativeBackendDescriptor()
         &Owns,
         &Get,
         &Telemetry,
-    };
+     nullptr, +[](halljoy::observation::Sink sink) { g_observation.Visit(sink,&Owns,&Get); }};
     return descriptor;
 }

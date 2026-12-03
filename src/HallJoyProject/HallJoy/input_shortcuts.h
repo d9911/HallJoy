@@ -1,6 +1,9 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_system_input.h"
+#endif
 
 // One shortcut system for every application command (Block Bound Keys toggle,
 // Pause/Resume). A key counts as held while its digital event OR its analog
@@ -40,12 +43,13 @@ constexpr bool Valid(unsigned s) noexcept {
     return ValidKey(key) && !(IsModifier(key) && Mods(s));
 }
 
-enum class Action : std::uint8_t { None = 0, BlockToggle, PauseToggle, Pause, Resume,
-    NextProfile, AutoProfiles, ProfileSlot0 };
 // Game profile commands: next profile, return to automatic, and one slot per
 // profile that has its own shortcut (game_profile_rules.h kMaxProfileShortcuts).
 constexpr unsigned kProfileSlots = 12;
-constexpr unsigned kActionCount = 6 + kProfileSlots;
+enum class Action : std::uint8_t { None = 0, BlockToggle, PauseToggle, Pause, Resume,
+    NextProfile, AutoProfiles, ProfileSlot0, MidiBlockToggle = ProfileSlot0 + kProfileSlots };
+constexpr unsigned BindingIndex(Action action) noexcept { return static_cast<unsigned>(action) - 1; }
+constexpr unsigned kActionCount = static_cast<unsigned>(Action::MidiBlockToggle);
 constexpr Action ProfileSlot(unsigned i) noexcept { return static_cast<Action>(static_cast<unsigned>(Action::ProfileSlot0) + i); }
 constexpr int ProfileSlotIndex(Action a) noexcept {
     const unsigned v = static_cast<unsigned>(a), first = static_cast<unsigned>(Action::ProfileSlot0);
@@ -53,6 +57,100 @@ constexpr int ProfileSlotIndex(Action a) noexcept {
 }
 using Bindings = std::array<unsigned, kActionCount>; // index = Action - 1
 
+// Result metadata for the configured Resume key. The logger never receives the key.
+enum class ResumeKeyObservation : unsigned {
+    None, Capture, AlreadyPressed, Unmatched, Matched, WrongModifiers, NotApplicable, AnalogHeld
+};
+
+#if defined(HALLJOY_RUST_MAPPING)
+static_assert(kActionCount == system_input::ShortcutActions);
+static_assert(static_cast<unsigned>(ResumeKeyObservation::AnalogHeld) == 7u);
+
+class Engine {
+public:
+    template <class Applicable, class IsBound, class Emit>
+    bool Digital(unsigned hid, bool down, const Bindings& bindings,
+        Applicable&& applicable, IsBound&& isBound, Emit&& emit) noexcept {
+        auto accepts = [&](unsigned action) { return applicable(static_cast<Action>(action)); };
+        auto bound = [&](unsigned key) { return isBound(key); };
+        const auto result = system_input::halljoy_shortcut_digital_v1(&state_, hid, down,
+            bindings.data(), Predicate(accepts), Predicate(bound));
+        if (result >> 8) emit(static_cast<Action>(result >> 8));
+        return (result & 1u) != 0;
+    }
+
+    template <class Applicable, class IsBound, class Emit>
+    void Analog(unsigned hid, unsigned milli, const Bindings& bindings,
+        Applicable&& applicable, IsBound&& isBound, Emit&& emit) noexcept {
+        auto accepts = [&](unsigned action) { return applicable(static_cast<Action>(action)); };
+        auto bound = [&](unsigned key) { return isBound(key); };
+        const auto action = system_input::halljoy_shortcut_analog_v1(&state_, hid, milli,
+            bindings.data(), Predicate(accepts), Predicate(bound));
+        if (action) emit(static_cast<Action>(action));
+    }
+
+    template <class Applicable, class IsBound, class Read, class Emit>
+    void PollAnalog(const Bindings& bindings, Applicable&& applicable, IsBound&& isBound,
+        Read&& readMilli, Emit&& emit) noexcept {
+        auto accepts = [&](unsigned action) { return applicable(static_cast<Action>(action)); };
+        auto bound = [&](unsigned key) { return isBound(key); };
+        auto read = [&](unsigned key) { return static_cast<unsigned>(readMilli(key)); };
+        const system_input::InputReader reader{&read, [](void* context, std::uint32_t key) {
+            return (*static_cast<decltype(read)*>(context))(key);
+        }};
+        std::uint8_t actions[system_input::FiredCapacity]{};
+        const auto count = system_input::halljoy_shortcut_poll_v1(&state_, bindings.data(),
+            Predicate(accepts), Predicate(bound), reader, &actions);
+        for (std::size_t i = 0; i < count; ++i) emit(static_cast<Action>(actions[i]));
+    }
+
+    template <class IsHeld, class IsBound>
+    bool LatchFocusedResume(unsigned binding, unsigned hid, IsHeld&& isHeld, IsBound&& isBound) noexcept {
+        auto held = [&](unsigned key) { return isHeld(key); };
+        auto bound = [&](unsigned key) { return isBound(key); };
+        return system_input::halljoy_shortcut_focus_resume_v1(&state_, binding, hid,
+            Predicate(held), Predicate(bound));
+    }
+
+    template <class IsBound>
+    ResumeKeyObservation InspectResumeKey(unsigned binding, bool applicable, IsBound&& isBound) const noexcept {
+        auto bound = [&](unsigned key) { return isBound(key); };
+        return static_cast<ResumeKeyObservation>(system_input::halljoy_shortcut_resume_observation_v1(
+            &state_, binding, applicable, Predicate(bound)));
+    }
+
+    template <class Visit>
+    void ForEachAnalogKey(const Bindings& bindings, Visit&& visit) const noexcept {
+        std::uint8_t keys[system_input::AnalogKeyCapacity]{};
+        const auto count = system_input::halljoy_shortcut_analog_keys_v1(&state_, bindings.data(), &keys);
+        for (std::size_t i = 0; i < count; ++i) visit(keys[i]);
+    }
+
+    void SeedDigital(unsigned hid) noexcept { Control(system_input::ShortcutControl::Seed, hid); }
+    void ResetAnalog() noexcept { Control(system_input::ShortcutControl::ResetAnalog); }
+    void BeginCapture() noexcept { Control(system_input::ShortcutControl::BeginCapture); }
+    void CancelCapture() noexcept { Control(system_input::ShortcutControl::CancelCapture); }
+    unsigned TakeCapture() noexcept { return Control(system_input::ShortcutControl::TakeCapture); }
+    bool Capturing() const noexcept { return state_.capturing != 0; }
+    bool Pressed(unsigned hid) const noexcept {
+        return hid > 0 && hid < 256 && (state_.digital[hid] || state_.analog[hid]);
+    }
+
+private:
+    template <class Fn>
+    static system_input::InputPredicate Predicate(Fn& fn) noexcept {
+        return { &fn, [](void* context, std::uint32_t key) -> bool {
+            return (*static_cast<Fn*>(context))(key);
+        } };
+    }
+
+    unsigned Control(system_input::ShortcutControl operation, unsigned hid = 0) noexcept {
+        return system_input::halljoy_shortcut_control_v1(&state_, static_cast<unsigned>(operation), hid);
+    }
+
+    system_input::Shortcuts state_{};
+};
+#else
 class Engine {
 public:
     // Digital key event from the low-level hook. Returns true when this
@@ -96,6 +194,16 @@ public:
         else if (was && !Pressed(hid)) OnRelease(hid);
     }
 
+    // The focused queue can see an edge that the hook missed. Keep the
+    // analog tail of that key from firing the shared toggle after Resume.
+    template <class IsHeld, class IsBound>
+    bool LatchFocusedResume(unsigned binding, unsigned hid, IsHeld&& isHeld, IsBound&& isBound) noexcept {
+        if (capturing_ || !binding || !Valid(binding) || Key(binding) != hid ||
+            !ModifiersMatch(Mods(binding), hid, isHeld, isBound)) return false;
+        latched_[hid] = 1;
+        return true;
+    }
+
     // Keys already down when the hook starts were delivered to Windows.
     void SeedDigital(unsigned hid) noexcept {
         if (!InRange(hid)) return;
@@ -129,6 +237,18 @@ public:
 
     bool Pressed(unsigned hid) const noexcept { return InRange(hid) && (digital_[hid] || analog_[hid]); }
 
+    template <class IsBound>
+    ResumeKeyObservation InspectResumeKey(unsigned binding, bool applicable, IsBound&& isBound) const noexcept {
+        const unsigned hid = Key(binding);
+        if (!Valid(binding)) return ResumeKeyObservation::None;
+        if (capturing_) return ResumeKeyObservation::Capture;
+        if (digital_[hid]) return ResumeKeyObservation::AlreadyPressed;
+        if (analog_[hid]) return ResumeKeyObservation::AnalogHeld;
+        if (!ModifiersMatch(Mods(binding), hid, isBound)) return ResumeKeyObservation::WrongModifiers;
+        if (!applicable) return ResumeKeyObservation::NotApplicable;
+        return ResumeKeyObservation::Unmatched;
+    }
+
     // Keys whose analog depth must be sampled for the current bindings.
     template <class Visit>
     void ForEachAnalogKey(const Bindings& bindings, Visit&& visit) const noexcept {
@@ -152,9 +272,14 @@ private:
 
     template <class IsBound>
     bool ModifiersMatch(unsigned required, unsigned mainHid, IsBound& isBound) const noexcept {
+        return ModifiersMatch(required, mainHid, [this](unsigned hid) { return Pressed(hid); }, isBound);
+    }
+
+    template <class IsHeld, class IsBound>
+    static bool ModifiersMatch(unsigned required, unsigned mainHid, IsHeld&& isHeld, IsBound& isBound) noexcept {
         unsigned held = 0;
         for (unsigned hid = 224; hid <= 231; ++hid) {
-            if (hid == mainHid || !Pressed(hid)) continue;
+            if (hid == mainHid || !isHeld(hid)) continue;
             const unsigned bit = ModifierBit(hid);
             if (required & bit) { held |= bit; continue; }
             // A gamepad-bound modifier (for example Shift used as sprint) is a
@@ -208,5 +333,6 @@ private:
     unsigned result_ = 0;
     unsigned pendingModifier_ = 0;
 };
+#endif
 
 } // namespace halljoy::shortcuts

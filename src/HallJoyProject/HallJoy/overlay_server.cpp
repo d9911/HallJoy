@@ -1,5 +1,6 @@
 ﻿#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -22,6 +23,9 @@
 #include <vector>
 
 #include "overlay_server.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_overlay.h"
+#endif
 #include "analog_key_codes.h"
 #include "backend.h"
 #include "keyboard_layout.h"
@@ -204,12 +208,15 @@ static void OverlayPerfMaybeLog()
     SupportLog_OverlaySummary(line);
 }
 
+#if !defined(HALLJOY_RUST_MAPPING)
 static void AppendUInt(std::string& out, unsigned value)
 {
     char buf[16]{};
     auto r = std::to_chars(buf, buf + sizeof(buf), value);
     out.append(buf, r.ptr);
 }
+
+#endif
 
 static void AppendUInt64(std::string& out, unsigned long long value)
 {
@@ -253,6 +260,7 @@ static std::string Utf8FromWide(const wchar_t* w)
     return out;
 }
 
+#if !defined(HALLJOY_RUST_MAPPING)
 static std::string JsonEscape(const std::string& s)
 {
     std::string out;
@@ -282,6 +290,8 @@ static std::string JsonEscape(const std::string& s)
     }
     return out;
 }
+
+#endif
 
 static void OverlaySetLastError(const wchar_t* msg)
 {
@@ -323,6 +333,62 @@ static std::string OverlaySessionTokenCopy()
 static std::string OverlayBuildStateJson()
 {
     uint64_t beginUs = OverlayNowUs();
+#if defined(HALLJOY_RUST_MAPPING)
+    const auto layout = KeyboardLayout_GetOverlaySnapshot();
+    const auto* unassigned = UiText(L"Unassigned");
+    const auto count = layout ? layout->keys.size() : 0u;
+    struct LayoutContext {
+        const KeyboardLayoutSnapshot* layout;
+        const wchar_t* unassigned;
+    } context{layout.get(), unassigned};
+    const HallJoyOverlaySettingsV1 settings{
+        GetTickCount64(), OverlayServer_GetAccentColor(), OverlayServer_GetLabelColor(),
+        OverlayServer_GetEffectFlags(),
+        {
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_Smoothing)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_Glass)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_Bloom)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_EdgeSweep)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_MicroScale)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_LabelContrast)),
+            static_cast<uint32_t>(OverlayServer_GetEffectStrengthPercent(OverlayEffect_GlassRimLight))
+        },
+        static_cast<uint32_t>(OverlayServer_GetRefreshIntervalMs()),
+        OverlayServer_GetFillDirection() == OverlayFillDirection::TopDown,
+        OverlayServer_GetUseRawDepth(),
+        static_cast<uint32_t>(OverlayServer_GetLabelFontIndex()),
+        static_cast<uint32_t>(OverlayServer_GetLabelSizePx()),
+        static_cast<uint32_t>(OverlayServer_GetLabelShadowPercent())
+    };
+    const HallJoyOverlayKeysV1 keys{&context, count,
+        +[](const void* opaque, size_t index, HallJoyOverlayKeyV1* key) noexcept {
+            const auto& ctx = *static_cast<const LayoutContext*>(opaque);
+            const auto& k = ctx.layout->keys[index];
+            const auto* label = k.generatedUnassignedLabel ? ctx.unassigned : k.label;
+            const auto supported = halljoy::keycode::IsSupported(k.hid);
+            *key = {
+                reinterpret_cast<const uint16_t*>(label), label ? wcslen(label) : 0,
+                k.hid, static_cast<uint32_t>(k.row), static_cast<uint32_t>(KeyboardLayout_KeyY(k)),
+                static_cast<uint32_t>(k.x), static_cast<uint32_t>(k.w), static_cast<uint32_t>(k.h),
+                static_cast<uint32_t>(k.notchW), static_cast<uint32_t>(k.notchY),
+                supported ? static_cast<uint32_t>(BackendUI_GetRawMilli(k.hid)) : 0u,
+                supported ? static_cast<uint32_t>(BackendUI_GetAnalogMilli(k.hid)) : 0u
+            };
+        }};
+    // An escaped UTF-16 code unit needs at most six bytes. The fixed budget
+    // per key covers all ten numeric fields even at the uint32_t limit.
+    size_t capacity = 2048;
+    if (layout) {
+        for (const auto& k : layout->keys) {
+            const auto* label = k.generatedUnassignedLabel ? unassigned : k.label;
+            capacity += 224 + 6 * (label ? wcslen(label) : 0);
+        }
+    }
+    std::string ss(capacity, '\0');
+    const auto length = halljoy_overlay_state_json_v1(&settings, &keys, ss.data(), ss.size());
+    if (!length) throw std::runtime_error("Input Overlay state exceeded its encoding buffer");
+    ss.resize(length);
+#else
     OverlayFillDirection direction = OverlayServer_GetFillDirection();
     uint32_t flags = OverlayServer_GetEffectFlags();
     uint32_t color = OverlayServer_GetAccentColor();
@@ -410,7 +476,7 @@ static std::string OverlayBuildStateJson()
             ? BackendUI_GetAnalogMilli(k.hid) : 0;
         if (i != 0) ss += ',';
         ss += "{\"label\":\"";
-        ss += JsonEscape(Utf8FromWide(k.label));
+        ss += JsonEscape(Utf8FromWide(k.generatedUnassignedLabel ? UiText(L"Unassigned") : k.label));
         ss += "\",\"hid\":";
         AppendUInt(ss, (unsigned)k.hid);
         ss += ",\"row\":";
@@ -435,6 +501,7 @@ static std::string OverlayBuildStateJson()
     }
     ss += "]}";
 
+#endif
     uint64_t durUs = OverlayNowUs() - beginUs;
     {
         std::lock_guard<std::mutex> lock(g_overlayPerfServerMutex);
@@ -453,7 +520,7 @@ static const char* OverlayHtml()
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HallJoy Input Overlay</title>
+<title></title>
 <style>
 html,body{margin:0;background:transparent;overflow:hidden}
 #c{position:fixed;inset:0;width:100vw;height:100vh;display:block}
@@ -995,9 +1062,11 @@ static bool OverlaySend(SOCKET s, const std::string& status, const std::string& 
 
 static constexpr size_t kOverlayMaxHeaderBytes = 8u * 1024u;
 static constexpr size_t kOverlayMaxBodyBytes = 4u * 1024u;
-static constexpr size_t kOverlayMaxTargetBytes = 2u * 1024u;
 static constexpr size_t kOverlayMaxBufferedBytes = kOverlayMaxHeaderBytes + kOverlayMaxBodyBytes;
+#if !defined(HALLJOY_RUST_MAPPING)
+static constexpr size_t kOverlayMaxTargetBytes = 2u * 1024u;
 static constexpr uint64_t kOverlayMaxClientMetric = 1000000000ull;
+#endif
 
 enum class OverlayHttpParseResult
 {
@@ -1023,6 +1092,47 @@ struct OverlayHttpRequest
     bool cookiePresent = false;
 };
 
+#if defined(HALLJOY_RUST_MAPPING)
+static OverlayHttpParseResult OverlayParseHttpRequest(
+    const std::string& buffered, OverlayHttpRequest& request)
+{
+    static_assert(static_cast<unsigned>(OverlayHttpParseResult::Ready) == HALLJOY_OVERLAY_READY &&
+                  static_cast<unsigned>(OverlayHttpParseResult::PayloadTooLarge) == HALLJOY_OVERLAY_PAYLOAD_TOO_LARGE);
+    HallJoyOverlayHttpRequestV1 frame{};
+    const auto result = halljoy_overlay_http_parse_v1(buffered.data(), buffered.size(), &frame);
+    if (result != HALLJOY_OVERLAY_READY) return static_cast<OverlayHttpParseResult>(result);
+
+    auto assign = [&](HallJoyOverlaySpanV1 field, std::string& value) {
+        if (field.offset == SIZE_MAX) return false;
+        value.assign(buffered.data() + field.offset, field.length);
+        return true;
+    };
+    assign(frame.target, request.target);
+    request.originPresent = assign(frame.origin, request.origin);
+    request.cookiePresent = assign(frame.cookie, request.cookie);
+    request.hostPresent = assign(frame.host, request.host);
+    request.frameBytes = frame.frame_bytes;
+    request.keepAlive = frame.keep_alive != 0;
+    return OverlayHttpParseResult::Ready;
+}
+
+static bool OverlayOriginAllowed(const OverlayHttpRequest& request)
+{
+    return halljoy_overlay_origin_allowed_v1(
+        request.hostPresent ? request.host.data() : nullptr, request.host.size(),
+        request.originPresent ? request.origin.data() : nullptr, request.origin.size(),
+        g_overlayPort.load(std::memory_order_acquire)) != 0;
+}
+
+static bool OverlayRequestHasSessionCookie(const OverlayHttpRequest& request)
+{
+    if (!request.cookiePresent) return false;
+    const auto token = OverlaySessionTokenCopy();
+    return halljoy_overlay_session_cookie_v1(request.cookie.data(), request.cookie.size(),
+        token.data(), token.size()) != 0;
+}
+
+#else
 static char OverlayAsciiLower(char value)
 {
     return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
@@ -1322,8 +1432,13 @@ static OverlayQueryResult OverlayQueryUInt(
     return found ? OverlayQueryResult::Valid : OverlayQueryResult::Missing;
 }
 
+#endif
 static bool OverlayRecordClientPerf(const std::string& query)
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    uint64_t values[HALLJOY_OVERLAY_METRIC_COUNT]{};
+    if (!halljoy_overlay_client_metrics_v1(query.data(), query.size(), &values)) return false;
+#else
     struct Metric
     {
         const char* name;
@@ -1351,17 +1466,21 @@ static bool OverlayRecordClientPerf(const std::string& query)
     if (metrics[0].result != OverlayQueryResult::Valid || metrics[0].value == 0)
         return false;
 
+    uint64_t values[10]{};
+    for (size_t i = 0; i < std::size(values); ++i) values[i] = metrics[i].value;
+#endif
+
     g_perfClientReports.fetch_add(1, std::memory_order_relaxed);
-    g_perfClientFrames.fetch_add(metrics[0].value, std::memory_order_relaxed);
-    g_perfClientFetches.fetch_add(metrics[1].value, std::memory_order_relaxed);
-    g_perfClientFetchUs.fetch_add(metrics[2].value, std::memory_order_relaxed);
-    g_perfClientRenderUs.fetch_add(metrics[3].value, std::memory_order_relaxed);
-    g_perfClientLayoutUs.fetch_add(metrics[4].value, std::memory_order_relaxed);
-    g_perfClientSpriteHits.fetch_add(metrics[5].value, std::memory_order_relaxed);
-    g_perfClientSpriteMisses.fetch_add(metrics[6].value, std::memory_order_relaxed);
-    g_perfClientLabelMisses.fetch_add(metrics[7].value, std::memory_order_relaxed);
-    g_perfClientSpriteBuildUs.fetch_add(metrics[8].value, std::memory_order_relaxed);
-    g_perfClientLabelBuildUs.fetch_add(metrics[9].value, std::memory_order_relaxed);
+    g_perfClientFrames.fetch_add(values[0], std::memory_order_relaxed);
+    g_perfClientFetches.fetch_add(values[1], std::memory_order_relaxed);
+    g_perfClientFetchUs.fetch_add(values[2], std::memory_order_relaxed);
+    g_perfClientRenderUs.fetch_add(values[3], std::memory_order_relaxed);
+    g_perfClientLayoutUs.fetch_add(values[4], std::memory_order_relaxed);
+    g_perfClientSpriteHits.fetch_add(values[5], std::memory_order_relaxed);
+    g_perfClientSpriteMisses.fetch_add(values[6], std::memory_order_relaxed);
+    g_perfClientLabelMisses.fetch_add(values[7], std::memory_order_relaxed);
+    g_perfClientSpriteBuildUs.fetch_add(values[8], std::memory_order_relaxed);
+    g_perfClientLabelBuildUs.fetch_add(values[9], std::memory_order_relaxed);
     return true;
 }
 
@@ -1386,7 +1505,19 @@ static bool OverlayHandleClientRequest(SOCKET client, const OverlayHttpRequest& 
     if (path == "/" || path == "/index.html")
     {
         const std::string sessionToken = OverlaySessionTokenCopy();
-        return OverlaySend(client, "200 OK", "text/html; charset=utf-8", OverlayHtml(),
+        std::string page = OverlayHtml();
+        if (const auto title = page.find("</title>"); title != std::string::npos) {
+            const auto localized = Utf8FromWide(UiText(L"HallJoy Input Overlay"));
+            std::string escaped;
+            for (const char ch : localized) {
+                if (ch == '&') escaped += "&amp;";
+                else if (ch == '<') escaped += "&lt;";
+                else if (ch == '>') escaped += "&gt;";
+                else escaped.push_back(ch);
+            }
+            page.insert(title, escaped);
+        }
+        return OverlaySend(client, "200 OK", "text/html; charset=utf-8", page,
             request.keepAlive, responseOrigin, sessionToken);
     }
     else if (path == "/state")

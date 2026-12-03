@@ -4,14 +4,26 @@ Current workflow: 2026-10-31. Run from HallJoy-main. Read
 [active context](../current/OWNER_CONTEXT.md) and [build guide](BUILD_README.txt).
 Scripts define current gates; old release-readiness records describe their candidates.
 
+## Keyboard tester delivery
+
+Before a tester EXE, follow [TESTER_BUILD_CONTRACT](TESTER_BUILD_CONTRACT.md).
+The normal release wrapper validates registered end-to-end admission receipts on
+the exact candidate, before installation, and records its hash. Metadata-only
+variations must reach analog subscription/read; justified hard refusals must have
+negative cases and ordinary-log reasons. See `tester_delivery_cases.json`.
+
 ## Ordinary source change
 
-Run each once, with the exact-input test cache enabled:
+Use the combined command with the exact-input test cache enabled.
 
 ```powershell
-python tools/run_native_backend_checks.py --require-compiler
-powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/build_release.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/build_release.ps1 -RunNativeChecks
 ```
+
+The combined command executes the shared support diagnostics gate in the native
+run, ahead of the Release compile. The wrapper without -RunNativeChecks runs the
+standalone support diagnostics gate. For native-only work use
+`python tools/run_native_backend_checks.py --require-compiler`.
 
 Never `HALLJOY_NO_TEST_CACHE=1`; do not repeat PASS without a relevant change.
 `research_reference_checks.py --record` only follows a changed pinned source.
@@ -19,8 +31,12 @@ Full dependency rebuilds use BUILD.cmd, which already runs the unified gate;
 do not duplicate the full and incremental workflows merely to repeat checks.
 
 The native runner validates static contracts and portable C++ behavior. The release
-wrapper builds a complete candidate, runs linked-image, legal-resource,
-production-profile/layout and startup recovery checks before installation. It
+wrapper builds a complete candidate and runs linked-image, legal-resource,
+production-profile/layout and startup recovery checks before installation.
+The exact-image checks overlap the isolated profile simulator gate. The tester
+runner uses up to three isolated processes in the incremental wrapper and keeps
+all receipts in contract order. Both gates must succeed before publishing.
+Read CANDIDATE_GATE, PROFILE_GATE and POST_BUILD_GATES wall times in build logs. It
 enforces the independent full native catalog and Supported layouts. The publisher
 closes/restores only the exact installed app when necessary:
 [build lifecycle](../current/BUILD_LIFECYCLE_2026-09-27.md).
@@ -37,10 +53,26 @@ GitHub assertion. Workflow regressions:
 
 ```powershell
 python -m unittest discover -s tools/tests -p test_project_context.py
+python -m unittest discover -s tools/tests -p test_support_promotion.py
 python src/HallJoyProject/tests/s20_build_docs_static_audit.py
 ```
 
 These checks do not establish app behavior or skip mandatory source checks.
+
+## Required regression coverage
+
+[Historical-loss audit](../current/LOST_FIXES_AUDIT_2026-11-17.md) records the
+review of retained snapshots. `regression_contracts.json` is an independent,
+explicit ledger of required test registrations, profile receipts and minimum
+exact-image family cases. It is not generated from the suite it protects.
+
+`python tools/check_regression_contracts.py` checks the source registrations
+before the ordinary build. The native runner discovers the static audit and its
+negative-fixture tests. The profile wrapper also passes its actual result file
+with `--profile-evidence`: test source presence cannot substitute for execution.
+Existing behavioral tests and exact-image checks remain authoritative; this
+small file-only guard adds no compiler pass or hardware access. Intentional
+replacements must update the ledger with documented equivalent coverage.
 
 ## Targeted regression evidence
 
@@ -83,3 +115,18 @@ publication authorization. Check publication inputs in the cleaned Git checkout,
 not the extracted workspace.
 [Historical guide](../archive/TESTING_BEFORE_2026-09-20.md) retains older qualification
 and soak evidence. Those dates/targets are not additional release gates.
+
+
+Windows CPU budget (2026-11-16)
+------------------------------
+Compiler trees and the native test runner share one Windows job with a90% CPU
+hard cap and BelowNormal priority. Entry points: BUILD.cmd/full build, ordinary
+build_release.ps1, profile simulator, Rust working build and run_native_backend_checks.py.
+The wrapper joins before starting a compiler; children inherit the same job, so
+nested entries do not multiply caps. A retained job handle preserves the limit
+after the helper exits. An unavailable limit fails explicitly before compiling.
+MSBuild node reuse is disabled for these wrapped invocations. The build publisher
+and its restored ordinary HallJoy process stay outside the compiler job. Other
+programs can still contribute additional CPU load. Query/readback tests cover
+child/grandchild inheritance, repeated join, priority, arguments and exit codes.
+See tools/build_cpu_budget.py and build_cpu_budget.ps1; no extra install required.

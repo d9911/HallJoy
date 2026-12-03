@@ -1,3 +1,4 @@
+#include "ui_language.h"
 #include "keychron_onboard_identity.h"
 #include "keychron_onboard_gamepad.h"
 #include <stdexcept>
@@ -14,8 +15,10 @@
 #include "physical_analog_state.h"
 #include "realtime_loop.h"
 #include "settings.h"
+#include "midi_profile.h"
 #include "profile_runtime_gate.h"
 #include "support_log.h"
+#include "win_util.h"
 #include "worker_exception_barrier.h"
 #include <atomic>
 #include <mutex>
@@ -69,6 +72,15 @@ bool Prepare() {
     std::lock_guard<std::mutex> lock(service);
     if(thread) return reserved.load();
     reserved.store(false);present.store(false);chosen={};
+#if defined(HALLJOY_RUST_MAPPING) && defined(HALLJOY_KEYCHRON_ONBOARD_EXPERIMENTAL)
+    if (DepthRouteSelected()) return false;
+#else
+    if (KeychronOnboard_UapRouteSelected()) {
+        SupportLog_Event("k4.uap_route_selected", 1);
+        halljoy::perf::Mark("k4.uap_route_selected", 1);
+        return false;
+    }
+#endif
     // Routing is decided once per engine generation, before UAP starts. After
     // a previous session the K4 re-enumerates (native mode off) and its vendor
     // interface can be briefly missing or still held. While the K4 is plugged
@@ -92,9 +104,8 @@ bool Prepare() {
         if(K4UsbDevicePresent() || stage!=PrepareStage::NoDevice)
             SupportLog_Event("k4.onboard_prepare_failed",static_cast<unsigned>(stage),SupportLog_Data(attempts));
         if(stage==PrepareStage::Open) SupportLog_Event("k4.onboard_open_failed",attempts,SupportLog_Win32(openError));
-        // HJO1 firmware is served by the onboard protocol only, never by the
-        // UAP fallback: reserve its vendor collection so the analog host skips
-        // it. The application retries the onboard route when it can
+        // The default onboard route reserves the HJO1 vendor collection so
+        // the analog host skips it. The application retries when it can
         // (App: K4 late takeover).
         unsigned held=0;
         for(const auto& path:K4HjoVendorInterfaces())
@@ -194,6 +205,7 @@ unsigned Body() {
         const auto sessionStart=GetTickCount64();
         auto nextProfile=uint64_t{0};
         auto appliedRevision=uint64_t{0};
+        halljoy::observation::FullFrameClock frameClock;
         while(!stopping.load() && healthy) {
             const auto now=GetTickCount64();
             const bool enabled=admitted.load() && Settings_GetVirtualGamepadsEnabled();
@@ -208,7 +220,21 @@ unsigned Body() {
                 hjo_profile profile{};
                 const auto captured=CaptureProfile(profile);
                 if(captured!=ProfileResult::Busy) {nextProfile=now+100;appliedRevision=revision;}
-                if(captured==ProfileResult::Ready) {
+                if(captured==ProfileResult::Ready && hjo_profile_has_binding_curves(&profile) && K4FirmwareBindingCurves().load()==0) {
+                    if(client.Active()){healthy=client.Close();ClearPad();}
+                    if(state.exchange(18)!=18)SupportLog_Event("k4.binding_curves_firmware_required",4);
+                } else if(captured==ProfileResult::MultipleTriggerKeys) {
+                    if(client.Active()){healthy=client.Close();ClearPad();}
+                    if(state.exchange(20)!=20)SupportLog_Event("k4.multiple_trigger_keys_unsupported",0);
+                } else if(captured==ProfileResult::BindingCurveCapacity) {
+                    if(client.Active()){healthy=client.Close();ClearPad();}
+                    if(state.exchange(19)!=19)SupportLog_Event("k4.binding_curves_profile_capacity",HJO_BINDING_CURVE_BYTES);
+                } else if(captured==ProfileResult::Ready && hjo_mapping_needs_v3(&profile.mapping) &&
+                    K4FirmwareButtonThresholds().load()==0) {
+                    // The host cannot change the firmware's physical XInput report.
+                    if(client.Active()) {healthy=client.Close();ClearPad();}
+                    if(state.exchange(17)!=17) SupportLog_Event("k4.threshold_firmware_required",3);
+                } else if(captured==ProfileResult::Ready) {
                     // Older firmware rejects unknown mapping flags; only send the
                     // Alt/Tab passthrough to firmware that advertises it.
                     if(!client.SupportsKeepAltTab()) profile.mapping.flags=static_cast<uint8_t>(profile.mapping.flags & ~HJO_KEEP_ALT_TAB);
@@ -226,20 +252,23 @@ unsigned Body() {
             healthy=client.KeepAlive();
             if(!healthy) failedStep=StepKeepAlive;
             const bool shortcutsNeedAnalog=halljoy::shortcuts::NeedsAnalog();
-            if(healthy && (now<monitorUntil.load() || shortcutsNeedAnalog)) {
+            const bool midiNeedsAnalog=admitted.load() && halljoy::midi::NeedsAnalog();
+            if(healthy && (now<monitorUntil.load() || shortcutsNeedAnalog || midiNeedsAnalog)) {
                 std::array<uint16_t,HJO_SLOTS> depth{};
                 healthy=client.Depth(depth);
                 if(!healthy) failedStep=StepDepth;
                 if(healthy) {
                     const auto stamp=GetTickCount64();
+                    const auto frame = frameClock.Sample();
                     for(unsigned i=0;i<HJO_SLOTS;++i) if(kSlotHid[i])
-                        values.Publish(static_cast<uint8_t>(i+1),static_cast<uint16_t>((uint32_t(depth[i])*1000+32767)/65535),stamp);
+                        values.Publish(static_cast<uint8_t>(i+1),static_cast<uint16_t>((uint32_t(depth[i])*1000+32767)/65535),
+                            stamp,frame);
                     lastFrame.store(stamp);updates.fetch_add(1);RealtimeLoop_NotifyInputChanged();
                 }
             }
             // Hidden UI needs no matrix reads unless a configured shortcut
             // still needs analog input. Pause/exit stop this worker entirely.
-            if(healthy && GetTickCount64()>=monitorUntil.load() && !shortcutsNeedAnalog) WaitForSingleObject(cancel,20);
+            if(healthy && GetTickCount64()>=monitorUntil.load() && !shortcutsNeedAnalog && !midiNeedsAnalog) WaitForSingleObject(cancel,20);
         }
         halljoy::perf::Mark("k4.loop_exit",healthy?1:0);
         Clear();
@@ -333,9 +362,12 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
     out->activeKeys=values.Active(GetTickCount64());
     const auto last=lastFrame.load();out->lastUpdateAgeMs=last?static_cast<uint32_t>(GetTickCount64()-last):0;
     const auto s=state.load();
-    const wchar_t* text=s==6?L"K4 HE onboard: worker failed":s==4?L"K4 HE onboard: active":s==3?L"K4 HE onboard: loading profile":
-        s>=10?L"K4 HE onboard: profile requires one pad and K4 keys, no mouse":
-        s==2?L"K4 HE onboard: controller off":L"K4 HE onboard: reconnecting";
+    const wchar_t* text=s==6?UiText(L"K4 HE onboard: worker failed"):s==4?UiText(L"K4 HE onboard: active"):s==3?UiText(L"K4 HE onboard: loading profile"):
+        s==19?UiText(L"K4 HE: distinct action curves exceed firmware profile memory"):
+        s==18?UiText(L"K4 HE: separate action curves require HJP4 firmware"):
+        s==17?UiText(L"K4 HE: button threshold requires HJP3 firmware"):
+        s>=10?UiText(L"K4 HE onboard: profile requires one pad and K4 keys, no mouse"):
+        s==2?UiText(L"K4 HE onboard: controller off"):UiText(L"K4 HE onboard: reconnecting");
     wcsncpy_s(out->status,text,_TRUNCATE);
 }
 }
@@ -345,8 +377,27 @@ bool KeychronOnboard_CopyPad(std::uint8_t* destination,std::size_t size) noexcep
 }
 std::uint64_t KeychronOnboard_MonitorGeneration() noexcept {return updates.load();}
 bool KeychronOnboard_OwnsOutput() noexcept {return reserved.load();}
+bool KeychronOnboard_UapRouteSelected() noexcept {
+    static const bool selected = []() noexcept {
+        try {
+            const auto directory = WinUtil_GetExeDir();
+            if (directory.empty()) return false;
+            const DWORD attributes = GetFileAttributesW((directory + L"HallJoy.k4-uap").c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return selected;
+}
 bool KeychronOnboard_NeedsTakeover() noexcept {
-    try { return !reserved.load() && !K4HjoVendorInterfaces().empty(); } catch (...) { return false; }
+#if defined(HALLJOY_RUST_MAPPING) && defined(HALLJOY_KEYCHRON_ONBOARD_EXPERIMENTAL)
+    if (DepthRouteSelected()) return false;
+#else
+    if (KeychronOnboard_UapRouteSelected()) return false;
+#endif
+    try { return !reserved.load() && !K4HjoVendorInterfaces().empty(); }
+    catch (...) { return false; }
 }
 void KeychronOnboard_SetAdmission(bool on) noexcept {admitted.store(on);}
 void KeychronOnboard_SetParkOnStop(bool park) noexcept {parkOnStop.store(park);}
@@ -366,8 +417,16 @@ const NativeAnalogBackendDescriptor& KeychronOnboard_GetNativeBackendDescriptor(
     static const NativeAnalogBackendDescriptor d{kNativeAnalogBackendAbiVersion,sizeof(NativeAnalogBackendDescriptor),
         "keychron-k4-onboard-hjo1",L"Keychron K4 HE onboard",NativeAnalogProtocol::KeychronOnboard,
         NativeAnalogStartPhase::BeforeUap,NativeAnalogBackendFlag_PolledTransport|NativeAnalogBackendFlag_ReadOnlyProbe,
-        Prepare,Start,Stop,Notify,Present,Connected,Owns,Get,Telemetry};
+        Prepare,Start,Stop,Notify,Present,Connected,Owns,Get,Telemetry, nullptr, +[](halljoy::observation::Sink sink) { values.Observations(sink); }};
     return d;
 }
 
 bool KeychronOnboard_WorkerHealthy() noexcept {return state.load()!=6;}
+
+const wchar_t* KeychronOnboard_ProfileNotice() noexcept {
+    const auto current=state.load();
+    return current==20?L"K4 onboard mode needs one key per trigger; controller is off.":
+        current==19?L"K4 action curves exceed profile RAM; reduce distinct curves to restore output.":
+        current==18?L"Update K4 firmware to use distinct action curves; controller is off.":
+        current==17?L"Update K4 firmware to change button thresholds; controller is off.":L"";
+}

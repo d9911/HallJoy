@@ -11,8 +11,14 @@ void KeySettingsPanel_SetSelectedHid(uint16_t hid);
 void KeySettingsPanel_EnableCustomControls(bool enabled);
 void KeySettingsPanel_UpdateCustomControlsLayout(HWND parent);
 void KeySettingsPanel_CloseCustomPopups();
+void KeySettingsPanel_CancelComboFacePress();
 int KeySettingsPanel_HeaderOffsetPx(HWND parent);
+int KeySettingsPanel_ButtonThresholdSectionHeightPx(HWND parent);
+float KeySettingsPanel_ButtonThreshold();
+void KeySettingsPanel_CancelButtonThresholdDrag();
+bool KeySettingsPanel_ButtonThresholdDragging();
 void KeySettingsPanel_DrawControls(HWND parent, HDC hdc);
+const wchar_t* KeySettingsPanel_HelpAt(HWND parent, POINT contentPoint);
 bool KeySettingsPanel_HandleCustomControlsMouse(HWND parent, UINT msg, WPARAM wParam, LPARAM lParam);
 // Discards unsaved curve edits by reloading the selected preset from disk.
 bool KeySettingsPanel_RevertPresetEdits(HWND parent);
@@ -72,3 +78,12 @@ bool KeySettingsPanel_GetCpWeightHintRect(HWND parent, RECT* outRc);
 // -----------------------------------------------------------------------------
 // Frees internal cached GDI resources used by the graph renderer.
 void KeySettingsPanel_Shutdown();
+
+// Separate-curve selector shares the Configuration viewport and Remap icons.
+bool KeySettingsPanel_ActiveBinding(unsigned* pad,unsigned* action);
+int KeySettingsPanel_GraphWidthPx(HWND parent);
+int KeySettingsPanel_GraphExtraHeightPx(HWND parent);
+bool KeySettingsPanel_ShowButtonThreshold();
+float KeySettingsPanel_ApplySelectedCurve(float raw);
+
+int KeySettingsPanel_SeparateCurveSectionHeightPx(HWND parent);

@@ -2,6 +2,10 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include "support_log.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_support_report.h"
+#include <memory>
+#endif
 #include "debug_log.h"
 #include "settings.h"
 #include "backend.h"
@@ -55,6 +59,13 @@ std::atomic<bool> researchPending{false};
 std::atomic<HWND> uiWindow{nullptr};
 std::atomic<DWORD> lastError{0};
 std::atomic<SupportLogInputConfigProvider> inputConfigProvider{nullptr};
+std::atomic<SupportLogReceiverTraceProvider> receiverTraceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> deviceEvidenceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> rongyuanEvidenceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> aulaF75EvidenceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> mchoseGt75EvidenceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> sparkEvidenceProvider{nullptr};
+std::atomic<SupportLogDeviceEvidenceProvider> midiEvidenceProvider{nullptr};
 HANDLE worker = nullptr, stopEvent = nullptr;
 std::wstring testMirrorDirectory;
 std::wstring testDirectory; // Optional isolated destination for real writer tests.
@@ -62,6 +73,7 @@ std::wstring testDirectory; // Optional isolated destination for real writer tes
 // Periodic state (HID inventory, snapshots) has its own window: one device change
 // writes about 70 such lines, which evicted the events that explain the change
 // (M1 V5 TMR log 2026-10-16 lost the first session's end and warning).
+#if !defined(HALLJOY_RUST_MAPPING)
 bool IsStateLine(const char* line) noexcept {
     const char* body = strchr(line, ' ');
     if (!body) return false;
@@ -72,6 +84,7 @@ bool IsStateLine(const char* line) noexcept {
         if (strncmp(body, prefix, strlen(prefix)) == 0) return true;
     return false;
 }
+#endif
 void Error(DWORD error) noexcept {
     if (lastError.exchange(error) != error)
         if (auto hwnd = uiWindow.load()) PostMessageW(hwnd, WM_APP + 362, 0, 0);
@@ -103,6 +116,9 @@ void BusReportedName(HDEVINFO devices, SP_DEVINFO_DATA& info, char* out, int siz
                 reinterpret_cast<PBYTE>(text), &bytes, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING)
             text[0] = 0;
     }
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_support_sanitize_name_v1(reinterpret_cast<const uint16_t*>(text), std::size(text), out, size);
+#else
     wchar_t clean[49]{}; size_t n = 0;
     for (const wchar_t* c = text; *c && n < 48; ++c) {
         wchar_t ch = *c;
@@ -110,6 +126,7 @@ void BusReportedName(HDEVINFO devices, SP_DEVINFO_DATA& info, char* out, int siz
         clean[n++] = ch;
     }
     if (!WideCharToMultiByte(CP_UTF8, 0, clean, -1, out, size, nullptr, nullptr)) out[0] = 0;
+#endif
 }
 void Inventory() {
     GUID guid{}; HidD_GetHidGuid(&guid);
@@ -149,6 +166,12 @@ const char* LifecycleName(unsigned state) noexcept {
     return state<std::size(names)?names[state]:"unknown";
 }
 void Snapshot() {
+    if (const auto provider=deviceEvidenceProvider.load()) provider();
+    if (const auto provider=rongyuanEvidenceProvider.load()) provider();
+    if (const auto provider=aulaF75EvidenceProvider.load()) provider();
+    if (const auto provider=mchoseGt75EvidenceProvider.load()) provider();
+    if (const auto provider=sparkEvidenceProvider.load()) provider();
+    if (const auto provider=midiEvidenceProvider.load()) provider();
     BackendAnalogTelemetry t{}; Backend_GetAnalogDiagnosticTelemetry(&t);
     char line[kLineBytes]{};
     static std::uint64_t sequence=0;
@@ -203,19 +226,29 @@ bool ReplaceLog(const std::wstring& source, const std::wstring& target) noexcept
         Sleep(25);
     }
 }
+bool WriteTextLine(HANDLE file, const char* text, DWORD length) noexcept {
+    DWORD written = 0;
+    if (!WriteFile(file, text, length, &written, nullptr) || written != length) return false;
+    return WriteFile(file, "\r\n", 2, &written, nullptr) && written == 2;
+}
 template <size_t N>
 bool WriteLine(HANDLE file, const std::array<char, N>& line) {
-    const DWORD length = static_cast<DWORD>(strlen(line.data())); DWORD written = 0;
-    if (!WriteFile(file, line.data(), length, &written, nullptr) || written != length) return false;
-    return WriteFile(file, "\r\n", 2, &written, nullptr) && written == 2;
+    return WriteTextLine(file, line.data(), static_cast<DWORD>(strlen(line.data())));
 }
 DWORD WINAPI Run(void*) noexcept {
     try {
+#if defined(HALLJOY_RUST_MAPPING)
+        std::deque<Line> researchEvidence;
+        bool haveTraceEvidence = false;
+        const std::unique_ptr<HallJoySupportHistoryV1, decltype(&halljoy_support_history_free_v1)>
+            history(halljoy_support_history_new_v1(), halljoy_support_history_free_v1);
+#else
         std::deque<Line> researchEvidence, traceEvidence;
         // Events and periodic state in separate windows, written merged in arrival order.
         struct Entry { std::uint64_t order; Line line; };
         std::deque<Entry> history, stateHistory;
         std::uint64_t order = 0;
+#endif
         std::vector<CaptureLine> capture; // writer copy of captureStore
         std::vector<Line> batch(kQueueLines);
         bool previousIncident = false, previousContinuous = false;
@@ -233,6 +266,7 @@ DWORD WINAPI Run(void*) noexcept {
         unsigned ticks = 0;
         Enqueue("session.begin version=" HALLJOY_VERSION_STRING_FULL " schema=2 privacy=no_keys_no_input_values_no_serials_no_paths; support absence is not proof of an unsupported keyboard");
         for (;;) {
+            const bool finalPass=stopping.load();
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
             const bool continuous = true;
             char pathLine[kLineBytes]{};
@@ -264,19 +298,39 @@ DWORD WINAPI Run(void*) noexcept {
             const bool snapshotRequested = snapshotRequest != completedSnapshot.load();
             const bool requested = bannerRequested || snapshotRequested;
             const bool failure = failurePending.exchange(false);
+#if defined(HALLJOY_RUST_MAPPING)
+            const auto plan = halljoy_support_plan_v1(
+                (continuous ? HALLJOY_SUPPORT_CONTINUOUS : 0) |
+                (incident ? HALLJOY_SUPPORT_INCIDENT : 0) |
+                (previousContinuous ? HALLJOY_SUPPORT_PREVIOUS_CONTINUOUS : 0) |
+                (previousIncident ? HALLJOY_SUPPORT_PREVIOUS_INCIDENT : 0) |
+                (requested ? HALLJOY_SUPPORT_REQUESTED : 0) |
+                (failure ? HALLJOY_SUPPORT_FAILURE : 0), ticks);
+            const bool trigger = (plan & HALLJOY_SUPPORT_TRIGGER) != 0;
+#else
             const bool trigger = failure || requested || (incident && !previousIncident) || (continuous && !previousContinuous);
+#endif
             if (bannerRequested) Enqueue("support.banner_shown incident_latched=1");
             if (snapshotRequested) Enqueue("support.snapshot_requested source=api");
             if (incident != previousIncident) SupportLog_Event("support.banner", incident);
             if (continuous != previousContinuous) SupportLog_Event("logging.continuous", continuous);
             const bool changed = inventoryDirty.exchange(false);
             if (trigger || changed) { Inventory(); Snapshot(); }
+#if defined(HALLJOY_RUST_MAPPING)
+            else if (plan & HALLJOY_SUPPORT_PERIODIC) Snapshot();
+            const bool research = researchPending.exchange(false);
+            bool shouldWrite = research || (plan & HALLJOY_SUPPORT_WRITE);
+            const bool mirrorEnabled = (plan & HALLJOY_SUPPORT_MIRROR) != 0;
+#else
             else if (ticks % 30 == 0) Snapshot();
             const bool research = researchPending.exchange(false);
             bool shouldWrite = research || failure || requested || continuous || incident || (previousIncident && !incident) || (previousContinuous && !continuous);
             const bool mirrorEnabled = continuous || previousContinuous;
+#endif
             previousIncident = incident; previousContinuous = continuous;
             ++ticks;
+            if (const auto provider=receiverTraceProvider.load()) provider();
+            if (const auto provider=midiEvidenceProvider.load()) provider();
             size_t count;
             AcquireSRWLockExclusive(&queueLock);
             count = queued;
@@ -311,6 +365,15 @@ DWORD WINAPI Run(void*) noexcept {
                     researchEvidence.push_back(batch[i]);
                 }
             }
+#if defined(HALLJOY_RUST_MAPPING)
+            for (size_t i = 0; i < count; ++i) {
+                if (!halljoy_support_history_push_v1(history.get(), batch[i].data())) {
+                    Error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 1;
+                }
+                haveTraceEvidence = haveTraceEvidence || strstr(batch[i].data(), " trace.") != nullptr;
+            }
+#else
             for(size_t i=0;i<count;++i) {
                 // Input-chain trace keeps its own window so it neither evicts
                 // nor is evicted by snapshots (support_log.h).
@@ -324,6 +387,7 @@ DWORD WINAPI Run(void*) noexcept {
                 window.push_back({++order, batch[i]});
                 if (window.size() > (state ? kStateLines : kHistoryLines)) window.pop_front();
             }
+#endif
 #if defined(HALLJOY_AULA_MINI60_DIAGNOSTIC) || defined(HALLJOY_IROK_NA87_DIAGNOSTIC) || defined(HALLJOY_DEVICE_SUPPORT_LOG)
             for (size_t i=0;i<count;++i) DebugLog_Write(L"[support] %S", batch[i].data());
             (void)shouldWrite; (void)mirrorEnabled; (void)destinations; (void)distinctMirror;
@@ -362,9 +426,22 @@ DWORD WINAPI Run(void*) noexcept {
                                 const bool rawHidPayload=std::any_of(researchEvidence.begin(),researchEvidence.end(),[](const Line& line){
                                     return strstr(line.data(),"HallJoy RedSquare unknown packet trace v2;")!=nullptr;
                                 });
-                                sprintf_s(header.data(),header.size(),"HallJoy " HALLJOY_VERSION_STRING_FULL " support report schema=2 utc=%04u-%02u-%02uT%02u:%02u:%02uZ bounded_history=512 bounded_state=512 no_keyboard_text=1 raw_hid_payload=%u bound_key_trace=%u",snapshotUtc.wYear,snapshotUtc.wMonth,snapshotUtc.wDay,snapshotUtc.wHour,snapshotUtc.wMinute,snapshotUtc.wSecond,rawHidPayload?1u:0u,traceEvidence.empty()?0u:1u);
+#if !defined(HALLJOY_RUST_MAPPING)
+                                const bool haveTraceEvidence = !traceEvidence.empty();
+#endif
+                                sprintf_s(header.data(),header.size(),"HallJoy " HALLJOY_VERSION_STRING_FULL " support report schema=2 utc=%04u-%02u-%02uT%02u:%02u:%02uZ bounded_history=512 bounded_state=512 no_keyboard_text=1 raw_hid_payload=%u bound_key_trace=%u midi_velocity_trace=%u",snapshotUtc.wYear,snapshotUtc.wMonth,snapshotUtc.wDay,snapshotUtc.wHour,snapshotUtc.wMinute,snapshotUtc.wSecond,rawHidPayload?1u:0u,haveTraceEvidence?1u:0u,midiEvidenceProvider.load()?1u:0u);
                                 ok=WriteLine(file,header); fileBytes=DWORD(strlen(header.data())+2);
                                 for (const auto& line : researchEvidence) { if (!ok || !(ok=WriteLine(file,line))) break; fileBytes += DWORD(strlen(line.data())+2); }
+#if defined(HALLJOY_RUST_MAPPING)
+                                struct HistorySink { HANDLE file; DWORD& bytes; } historySink{file, fileBytes};
+                                if (ok) ok = halljoy_support_history_emit_v1(history.get(), &historySink,
+                                    +[](void* context, const char* data, size_t length) noexcept -> uint32_t {
+                                        auto& local = *static_cast<HistorySink*>(context);
+                                        if (!WriteTextLine(local.file, data, static_cast<DWORD>(length))) return 0;
+                                        local.bytes += static_cast<DWORD>(length + 2);
+                                        return 1;
+                                    }) != 0;
+#else
                                 for (size_t e = 0, st = 0; ok && (e < history.size() || st < stateHistory.size());) {
                                     const bool event = st >= stateHistory.size() || (e < history.size() && history[e].order < stateHistory[st].order);
                                     const Line& line = event ? history[e++].line : stateHistory[st++].line;
@@ -373,6 +450,7 @@ DWORD WINAPI Run(void*) noexcept {
                                     fileBytes += DWORD(strlen(line.data())+2);
                                 }
                                 for (const auto& line : traceEvidence) { if (!ok || !(ok=WriteLine(file,line))) break; fileBytes += DWORD(strlen(line.data())+2); }
+#endif
                                 for (const auto& line : capture) { if (!ok || !(ok=WriteLine(file,line))) break; fileBytes += DWORD(strlen(line.data())+2); }
                                 std::vector<EvidenceLine> evidence;
                                 std::uint64_t omitted = 0;
@@ -414,7 +492,12 @@ DWORD WINAPI Run(void*) noexcept {
             }
             Error(destinations[0].error ? destinations[0].error : destinations[1].error);
 #endif
-            if (stopping.load()) break;
+            // Stop can arrive after this iteration captured its snapshot request.
+            // Always perform one complete pass that starts after Stop was observed.
+            if (stopping.load()) {
+                if(finalPass)break;
+                continue;
+            }
             if (WaitForSingleObject(stopEvent, 1000) == WAIT_OBJECT_0) stopping=true;
         }
     } catch (...) { Error(ERROR_UNHANDLED_EXCEPTION); return 1; }
@@ -452,15 +535,23 @@ bool SupportLog_Stop() noexcept {
     uiWindow=nullptr;
     if(!worker) return true;
     SupportLog_Event("session.end",0);
+    // The owner requested MIDI capture. Persist the final batch on normal exit.
+    if(midiEvidenceProvider.load()) (void)SupportLog_RequestSnapshot();
     stopping=true; SetEvent(stopEvent);
     if(WaitForSingleObject(worker,5000)!=WAIT_OBJECT_0) return false;
     CloseHandle(worker); CloseHandle(stopEvent); worker=nullptr; stopEvent=nullptr; return true;
 }
 void SupportLog_Event(const char* category, std::uint64_t value, SupportLogDetail detail) noexcept {
+#if defined(HALLJOY_RUST_MAPPING)
+    char line[256]{};
+    halljoy_support_event_v1(category, value, detail.value, static_cast<uint32_t>(detail.kind),
+        line, sizeof(line));
+#else
     const bool failure=detail.kind==SupportLogDetailKind::Win32 || detail.kind==SupportLogDetailKind::Protocol;
     const char* kind=detail.kind==SupportLogDetailKind::Win32?"win32":detail.kind==SupportLogDetailKind::Protocol?"protocol":detail.kind==SupportLogDetailKind::Data?"data":"none";
     char line[256]{};
     _snprintf_s(line,sizeof(line),_TRUNCATE,"%s value=%llu error=%llu detail=%llu detail_kind=%s",category,value,failure?detail.value:0,detail.value,kind);
+#endif
     Enqueue(line);
 }
 void SupportLog_OverlaySummary(const wchar_t* aggregate) noexcept {
@@ -477,6 +568,27 @@ void SupportLog_SetWindow(HWND window) noexcept { uiWindow=window; }
 DWORD SupportLog_LastError() noexcept { return lastError.load(); }
 std::uint64_t SupportLog_RequestSnapshot() noexcept { return ++requestedSnapshot; }
 void SupportLog_SetInputConfigProvider(SupportLogInputConfigProvider provider) noexcept { inputConfigProvider.store(provider); }
+void SupportLog_SetReceiverTraceProvider(SupportLogReceiverTraceProvider provider) noexcept {
+    receiverTraceProvider.store(provider);
+}
+void SupportLog_SetMidiEvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    midiEvidenceProvider.store(provider);
+}
+void SupportLog_SetSparkEvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    sparkEvidenceProvider.store(provider);
+}
+void SupportLog_SetMchoseGt75EvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    mchoseGt75EvidenceProvider.store(provider);
+}
+void SupportLog_SetAulaF75EvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    aulaF75EvidenceProvider.store(provider);
+}
+void SupportLog_SetRongyuanEvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    rongyuanEvidenceProvider.store(provider);
+}
+void SupportLog_SetDeviceEvidenceProvider(SupportLogDeviceEvidenceProvider provider) noexcept {
+    deviceEvidenceProvider.store(provider);
+}
 void SupportLog_Trace(const char* record) noexcept {
     if (!record || strncmp(record, "trace.", 6) != 0) return;
     Enqueue(record);

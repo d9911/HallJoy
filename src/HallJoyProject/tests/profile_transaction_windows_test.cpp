@@ -4,6 +4,7 @@
 #include "../HallJoy/settings_ini.h"
 #include "../HallJoy/settings.h"
 #include "../HallJoy/profile_ini.h"
+#include "../HallJoy/binding_actions.h"
 #include "../HallJoy/key_settings.h"
 #include "../HallJoy/keyboard_layout.h"
 #include "../HallJoy/analog_host_client.h"
@@ -14,7 +15,9 @@
 #include "../HallJoy/profile_runtime_gate.h"
 #include "../HallJoy/backend.h"
 #include "../HallJoy/keyboard_profiles.h"
+#include "../HallJoy/file_name_policy.h"
 #include "tray_window_test.h"
+#include "../HallJoy/windows_startup.h"
 #include "game_profiles_test.h"
 extern bool ProfilesPage_Test();
 extern bool CustomPage_TestPrintTree();
@@ -27,10 +30,18 @@ extern bool CustomPage_TestPrintTree();
 
 namespace fs = std::filesystem;
 extern bool KeyboardSubpages_TestOverlayTextEditing();
+extern int KeyboardSubpages_TestCurvePresetCreation();
 extern bool KeyboardSubpages_TestLayoutEditor();
 extern bool KeyboardSubpages_TestLayoutPicker();
 extern bool KeyboardLayout_TestCatalogInventory();
 extern bool KeySettingsPanel_TestHiddenControls();
+extern bool KeyboardUI_TestPreviewDeselection();
+extern bool KeyboardSubpages_TestGamepadTesterFrameSync();
+#ifdef HALLJOY_DISABLE_MIDI
+extern bool RemapPanel_TestGamepadOnly();
+#else
+extern bool MidiSettingsPage_TestInteractions();
+#endif
 namespace {
 void Check(bool value, const char* reason) { if (!value) throw std::runtime_error(reason); }
 void Write(const fs::path& path, const std::string& value) {
@@ -117,6 +128,48 @@ bool HallJoy_RunProfileTransactionTests() {
         Check(GlobalProfiles_Load(L"Default") && Settings_GetPollingMs()==1 && Settings_GetUIRefreshMs()==1,
             "obsolete malformed timing affected loading");
         result << "obsolete_timing_ignored=PASS legacy_and_bundle_and_setters\n";
+
+        // Threshold-only keys survive bundles independently of their curve flag.
+        Settings_SetButtonPressThreshold(.725f);
+        KeyDeadzone thresholdOnly{};thresholdOnly.useUniqueButtonThreshold=true;
+        thresholdOnly.buttonPressThreshold=.375f;
+        KeySettings_Set(7,thresholdOnly);
+        Check(GlobalProfiles_Save(L"ButtonThresholdFixture"),"threshold fixture save");
+        Settings_SetButtonPressThreshold(.8f);KeySettings_ClearAll();
+        Check(GlobalProfiles_Load(L"ButtonThresholdFixture"),"threshold fixture load");
+        Check(Settings_GetButtonPressThreshold()==.725f &&
+            !KeySettings_Get(7).useUnique && KeySettings_Get(7).useUniqueButtonThreshold &&
+            KeySettings_Get(7).buttonPressThreshold==.375f,"threshold values or independent flag lost");
+        const auto thresholdPath=GlobalProfiles_GetSettingsPath(L"ButtonThresholdFixture");
+        Check(WritePrivateProfileStringW(L"Input",L"ButtonPressThreshold",L"junk",thresholdPath.c_str())!=FALSE,"bad threshold fixture");
+        Check(!GlobalProfiles_Load(L"ButtonThresholdFixture") && Settings_GetButtonPressThreshold()==.725f &&
+            KeySettings_Get(7).buttonPressThreshold==.375f,"bad threshold partially applied");
+        Check(GlobalProfiles_Load(L"Default"),"restore default after threshold");
+        Check(Settings_GetButtonPressThreshold()==.1f && !KeySettings_Get(7).useUniqueButtonThreshold,
+            "legacy profile inherited prior threshold");
+        Check(GlobalProfiles_Delete(L"ButtonThresholdFixture"),"threshold fixture cleanup");
+        result << "button_threshold_bundle_independent_legacy_atomic=PASS\n";
+
+        // Per-action curves keep stable action/pad identities and inactive data.
+        auto splitKey=KeyDeadzone{};splitKey.useUnique=true;splitKey.separateBindingCurves=true;KeySettings_Set(4,splitKey);
+        auto actionA=KeyDeadzone{};actionA.outputCap=.375f;
+        auto actionB=KeyDeadzone{};actionB.outputCap=.875f;actionB.invert=true;
+        KeySettings_SetBindingCurve(4,0,10,actionA);KeySettings_SetBindingCurve(4,1,10,actionB);
+        Check(GlobalProfiles_Save(L"BindingCurveFixture"),"binding curve fixture save");
+        KeySettings_ClearAll();Check(GlobalProfiles_Load(L"BindingCurveFixture"),"binding curve fixture load");
+        KeyDeadzone loaded{};
+        Check(KeySettings_Get(4).separateBindingCurves && KeySettings_GetBindingCurve(4,0,10,loaded) && loaded.outputCap==.375f,
+            "binding curve first action lost");
+        Check(KeySettings_GetBindingCurve(4,1,10,loaded) && loaded.outputCap==.875f && loaded.invert,
+            "binding curve pad identity lost");
+        const auto bindingCurvePath=GlobalProfiles_GetSettingsPath(L"BindingCurveFixture");
+        Check(WritePrivateProfileStringW(L"BindingCurves",L"4_1_25",L"0,1,80,900,0,1000,380,330,680,660,1000,1000",bindingCurvePath.c_str())!=FALSE,"bad action fixture");
+        Check(!GlobalProfiles_Load(L"BindingCurveFixture") && KeySettings_GetBindingCurve(4,1,10,loaded) && loaded.outputCap==.875f,
+            "invalid binding identity partially applied");
+        Check(GlobalProfiles_Load(L"Default") && KeySettings_CaptureBindingCurves()->empty() && !KeySettings_Get(4).separateBindingCurves,
+            "legacy profile retained action curves");
+        Check(GlobalProfiles_Delete(L"BindingCurveFixture"),"binding fixture cleanup");
+        result << "binding_curves_bundle_identity_legacy_atomic=PASS\n";
 
         Check(halljoy::ini::HasBundle(AppPaths_SettingsIni().c_str()), "bundle marker missing");
         Check(Bytes(AppPaths_BindingsIni())==legacyBindings, "legacy bindings changed");
@@ -209,6 +262,11 @@ bool HallJoy_RunProfileTransactionTests() {
         KeySettings_Set(halljoy::wooting_physical::kRightFn, perKey);
         Bindings_SetTriggerForPad(3,Trigger::LT,halljoy::wooting_physical::kLeftSpace);
         Bindings_SetTriggerForPad(3,Trigger::RT,halljoy::wooting_physical::kRightSpace);
+        BindingActions_AppendForPad(3, BindAction::Trigger_LT, 5);
+        BindingActions_AppendForPad(3, BindAction::Trigger_RT, 6);
+        BindAction copiedTrigger{};
+        Check(BindingActions_TryGetByHidForPad(3, 5, copiedTrigger) && copiedTrigger == BindAction::Trigger_LT,
+            "appended trigger not visible to action lookup");
         Check(GlobalProfiles_Save(L"ConfigurationRoundtrip"), "configuration write failed");
         Settings_SetDiagnosticLogging(true);
         Check(GlobalProfiles_Load(L"A"), "reset before roundtrip failed");
@@ -242,13 +300,26 @@ bool HallJoy_RunProfileTransactionTests() {
         Check(!Settings_GetBlockKeysAllowAltTab() && Settings_GetBlockKeysHotkey() == shortcut,
             "gameplay profile overwrote global block preferences");
         Check(SettingsIni_Save(blockSettings.c_str()), "block preferences save failed");
+        const UINT midiShortcut = (MOD_CONTROL << 8) | 66u; // Ctrl+F9 (HID usage)
+        halljoy::midi::blockKeysAllowAltTab.store(false);
+        halljoy::midi::blockKeysShortcut.store(midiShortcut);
+        Check(SettingsIni_SaveWindow(blockSettings.c_str()), "MIDI block preferences window save failed");
+        halljoy::midi::blockKeysAllowAltTab.store(true);
+        halljoy::midi::blockKeysShortcut.store(0);
         Settings_SetBlockKeysAllowAltTab(true); Settings_SetBlockKeysHotkey(0);
         Check(SettingsIni_Load(blockSettings.c_str()) && !Settings_GetBlockKeysAllowAltTab() &&
             Settings_GetBlockKeysHotkey() == shortcut, "block preferences failed roundtrip");
+        Check(!halljoy::midi::blockKeysAllowAltTab.load() &&
+              halljoy::midi::blockKeysShortcut.load() == midiShortcut, "MIDI preferences failed roundtrip");
+        Check(WritePrivateProfileStringW(L"Window", L"MidiBlockKeysAllowAltTab", nullptr, blockSettings.c_str()) != 0 &&
+              WritePrivateProfileStringW(L"Window", L"MidiBlockKeysShortcut", nullptr, blockSettings.c_str()) != 0,
+              "remove MIDI preferences failed");
         Check(WritePrivateProfileStringW(L"Main", L"BlockKeysAllowAltTab", nullptr, blockSettings.c_str()) != 0, "remove Alt preference failed");
         Check(WritePrivateProfileStringW(L"Main", L"BlockKeysShortcut", nullptr, blockSettings.c_str()) != 0, "remove shortcut preference failed");
         Check(SettingsIni_Load(blockSettings.c_str()) && Settings_GetBlockKeysAllowAltTab() &&
             !Settings_GetBlockKeysHotkey(), "legacy block defaults failed");
+        Check(halljoy::midi::blockKeysAllowAltTab.load() && !halljoy::midi::blockKeysShortcut.load(),
+            "legacy MIDI block preferences did not get defaults");
         // Pre-update settings stored a virtual-key chord; it migrates to the
         // same physical key (VK_F8 -> HID F8) with the same modifiers.
         Check(WritePrivateProfileStringW(L"Main", L"BlockKeysHotkey",
@@ -280,15 +351,72 @@ bool HallJoy_RunProfileTransactionTests() {
         };
         checkCurve(KeySettings_Get(4)); checkCurve(KeySettings_Get(halljoy::keycode::kFn));
         checkCurve(KeySettings_Get(halljoy::wooting_physical::kRightFn));
-        Check(Bindings_GetTriggerForPad(3,Trigger::LT)==halljoy::wooting_physical::kLeftSpace &&
-            Bindings_GetTriggerForPad(3,Trigger::RT)==halljoy::wooting_physical::kRightSpace,
-            "physical split bindings did not survive profile roundtrip");
+        const AxisKeys savedLeft{halljoy::wooting_physical::kLeftSpace, 5};
+        const AxisKeys savedRight{halljoy::wooting_physical::kRightSpace, 6};
+        Check(Bindings_GetTriggerKeysForPad(3, Trigger::LT) == savedLeft &&
+            Bindings_GetTriggerKeysForPad(3, Trigger::RT) == savedRight,
+            "multiple trigger bindings did not survive profile roundtrip");
+
+        BindingsSnapshot triggerSnapshot{}, preparedTriggers{};
+        Bindings_Capture(triggerSnapshot);
+        const auto triggerExport = root / L"trigger-bindings-export.ini";
+        Check(SettingsIni_Save(triggerExport.c_str()) &&
+            Profile_WriteBindingsSnapshot(triggerExport.c_str(), triggerSnapshot) &&
+            Profile_PrepareIni(triggerExport.c_str(), preparedTriggers) &&
+            preparedTriggers.triggers[3][0] == savedLeft && preparedTriggers.triggers[3][1] == savedRight,
+            "multiple trigger bindings did not survive export roundtrip");
+        Check(WritePrivateProfileStringW(L"Pad4_Triggers", L"LT2", L"invalid", triggerExport.c_str()) &&
+            !Profile_PrepareIni(triggerExport.c_str(), preparedTriggers) &&
+            preparedTriggers.triggers[3][0] == savedLeft,
+            "malformed added trigger binding accepted or changed the snapshot");
+
+        const auto appBindings = root / L"trigger-bindings.ini";
+        Check(Profile_SaveIni(appBindings.c_str()) &&
+            Profile_PrepareIni(appBindings.c_str(), preparedTriggers) &&
+            preparedTriggers.triggers[3][0] == savedLeft && preparedTriggers.triggers[3][1] == savedRight,
+            "multiple trigger bindings did not survive application bindings save");
+
+        BindingActions_RemoveFromPad(3, BindAction::Trigger_LT, 5);
+        BindingActions_ApplyForPad(3, BindAction::Trigger_RT, 7);
+        Check(Bindings_GetTriggerKeysForPad(3, Trigger::LT) == AxisKeys{savedLeft[0]} &&
+            Bindings_GetTriggerKeysForPad(3, Trigger::RT) == AxisKeys{7},
+            "trigger single removal or replacement affected the wrong keys");
+        const auto legacyTriggers = root / L"legacy-triggers.ini";
+        Write(legacyTriggers, "[Pad4_Triggers]\nLT=4\nRT=8\n");
+        Check(Profile_PrepareIni(legacyTriggers.c_str(), preparedTriggers) &&
+            preparedTriggers.triggers[3][0] == AxisKeys{4} && preparedTriggers.triggers[3][1] == AxisKeys{8},
+            "legacy trigger profile did not load as single-key bindings");
+        Bindings_Apply(triggerSnapshot);
+        result << "trigger_multikey_append_replace_remove_persistence=PASS\n";
         const auto curvePath = fs::path(AppPaths_CurvePresetsDir()) / L"Roundtrip.ini";
         fs::create_directories(curvePath.parent_path());
         Check(KeyboardProfiles::SavePreset(curvePath.wstring(), perKey), "curve preset write failed");
         KeyDeadzone reloadedCurve{};
         Check(KeyboardProfiles::LoadPreset(curvePath.wstring(), reloadedCurve), "curve preset read failed");
         checkCurve(reloadedCurve);
+        Check(KeyboardProfiles::CreatePreset(L"Curve Creation Probe", perKey), "curve preset create failed");
+        Check(KeyboardProfiles::CreatePreset(L"Curve Creation Probe", perKey), "curve preset duplicate-name create failed");
+        std::wstring aliasedName = L"Curve Alias Probe";
+        std::wstring aliasedPath;
+        Check(FileNamePolicy_MakeUniqueChildPath(AppPaths_CurvePresetsDir(), aliasedName,
+            L".ini", aliasedName, aliasedPath) && aliasedName == L"Curve Alias Probe" &&
+            fs::path(aliasedPath).stem() == aliasedName,
+            "curve preset filename selection erased its aliased input");
+        std::vector<KeyboardProfiles::ProfileInfo> createdCurves;
+        KeyboardProfiles::RefreshList(createdCurves);
+        Check(std::any_of(createdCurves.begin(), createdCurves.end(), [](const auto& preset) {
+            return preset.name == L"Curve Creation Probe";
+        }) && std::any_of(createdCurves.begin(), createdCurves.end(), [](const auto& preset) {
+            return preset.name == L"Curve Creation Probe (1)";
+        }), "curve preset unique-name selection failed");
+        for (const auto& created : createdCurves) {
+            if (created.name == L"Curve Creation Probe" || created.name == L"Curve Creation Probe (1)") {
+                KeyDeadzone stored{};
+                Check(KeyboardProfiles::LoadPreset(created.path, stored), "new curve preset could not be reloaded");
+                checkCurve(stored);
+            }
+        }
+        result << "curve_preset_create_collision_alias=PASS\n";
         result << "configuration_nondefault_roundtrip=PASS per_key_and_extended=PASS curve_preset=PASS\n";
         const auto windowFile = root / "window-roundtrip.ini";
         Check(SettingsIni_Save(windowFile.c_str()), "window base fixture failed");
@@ -398,8 +526,41 @@ bool HallJoy_RunProfileTransactionTests() {
         result << "window_roundtrip_and_profile_isolation=PASS window_atomic_failure=PASS layout_base_save=PASS\n";
         Check(halljoy::tray::test::Run(), "tray lifecycle failed");
         result << "tray_lifecycle=PASS shell_failure_restart_restore_maximized private_desktop=PASS\n";
+        {
+            using namespace halljoy::windows_startup;
+            const auto tempKey = L"Software\\HallJoyStartupTest-" +
+                std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+            struct TestRegistry {
+                const std::wstring& name;
+                HKEY root = nullptr;
+                ~TestRegistry() {
+                    if (root) { RegCloseKey(root); RegDeleteTreeW(HKEY_CURRENT_USER, name.c_str()); }
+                }
+            } isolated{tempKey};
+            Check(RegCreateKeyExW(HKEY_CURRENT_USER, tempKey.c_str(), 0, nullptr, 0,
+                KEY_READ | KEY_WRITE, nullptr, &isolated.root, nullptr) == ERROR_SUCCESS, "isolated autorun key");
+            const auto command = Command(L"C:\\Program Files\\HallJoy\\HallJoy.exe");
+            const auto other = Command(L"D:\\Portable HallJoy\\HallJoy.exe");
+            Check(command == LR"("C:\Program Files\HallJoy\HallJoy.exe" --windows-startup)",
+                "autorun command quoting");
+            Check(!Registered(isolated.root, command) && Command(std::wstring(260, L'a')).empty(),
+                "autorun defaults or length check");
+            Check(Set(isolated.root, command, true) == ERROR_SUCCESS && Registered(isolated.root, command),
+                "enable autorun");
+            Check(Set(isolated.root, other, false) == ERROR_SUCCESS && Registered(isolated.root, command),
+                "another copy removed autorun");
+            Check(Set(isolated.root, other, true) == ERROR_SUCCESS &&
+                Registered(isolated.root, other) && !Registered(isolated.root, command), "retarget autorun");
+            Check(Set(isolated.root, other, false) == ERROR_SUCCESS && !Registered(isolated.root, other),
+                "disable autorun");
+        }
+        result << "windows_startup_registration=PASS quoted_path enable retarget disable isolated_registry=1\n";
         Check(KeyboardSubpages_TestOverlayTextEditing(), "overlay edit production event test failed");
         result << "overlay_edit_production_events=PASS private_desktop=PASS\n";
+        const int curvePresetStage = KeyboardSubpages_TestCurvePresetCreation();
+        result << "curve_preset_ui_stage=" << curvePresetStage << "\n";
+        Check(curvePresetStage == 0, "curve preset create UI event test failed");
+        result << "curve_preset_creation_ui=PASS\n";
         KeyboardLayout_SetPresetIndex(0);
         KeyboardLayout_SetOverlayPresetIndex(-1);
         Check(KeyboardLayout_GetOverlaySnapshot() == KeyboardLayout_GetSnapshot(), "overlay default does not follow main");
@@ -482,8 +643,13 @@ bool HallJoy_RunProfileTransactionTests() {
         if (!heroPassed) result << "hero84_failure_line=" << heroFailure << "\n";
         Check(heroPassed, "HERO84 production publication regression");
         result << "hero84_publication_alias_release_freshness=PASS\n";
-        Check(AnalogHostClient_TestTelemetryCoherence(), "production telemetry reader lost coherent inventory");
-        result << "production_telemetry_coherence_contention=PASS attempts=1000\n";
+        AnalogHostTelemetry retiredTelemetry{};
+        retiredTelemetry.available = true;
+        retiredTelemetry.deviceCount = 1;
+        Check(AnalogHostClient_NativeOnly() && !AnalogHostClient_GetTelemetry(&retiredTelemetry) &&
+            !retiredTelemetry.available && retiredTelemetry.deviceCount == 0,
+            "retired provider must clear stale telemetry without initializing a backend");
+        result << "retired_provider_telemetry_absent=PASS\n";
         Check(KeyboardLayout_TestAutomatic(), "automatic layout transitions/remapping/persistence failed");
         Check(KeyboardLayout_TestCatalogInventory(), "built-in catalog has unresolved model names");
         result << "automatic_layout_transitions_remapping_persistence=PASS\n";
@@ -491,6 +657,38 @@ bool HallJoy_RunProfileTransactionTests() {
         result << "overlay_layout_selection_and_persistence=PASS layout_editor_production_events=PASS\n";
         Check(KeySettingsPanel_TestHiddenControls(), "configuration sync exposed hidden backing controls");
         result << "configuration_hidden_controls_layout_selection_resize=PASS\n";
+        Check(KeyboardUI_TestPreviewDeselection(),"keyboard preview blank-click selection routing failed");
+        result << "configuration_preview_deselect_background_key_notch_foreground_fallback=PASS\n";
+        Check(KeyboardSubpages_TestGamepadTesterFrameSync(), "gamepad tester did not paint changed visible reports on frame");
+        result << "gamepad_tester_frame_sync=PASS\n";
+#ifdef HALLJOY_DISABLE_MIDI
+        BindingsSnapshot beforeMidiTest;
+        Bindings_Capture(beforeMidiTest);
+        const auto midiProfile = root / "prior-midi-profile.ini";
+        Write(midiProfile, "[Pad1_Axes]\nLX_Plus=26\n[Midi]\nEnabled=1\n"
+            "TouchVersion=2\nPortUtf16=0058\nK4=61\n");
+        Check(Profile_LoadIni(midiProfile.c_str()), "prior MIDI profile failed to load");
+        Check(!halljoy::midi::NeedsAnalog() && !Bindings_IsHidBound(4) &&
+              Bindings_GetAxis(Axis::LX).plusHid() == 26, "MIDI leaked into active bindings");
+        Check(!halljoy::midi::Get()->blockBoundKeys, "legacy MIDI profile opted into blocking");
+        halljoy::midi::Edit([](auto& midi) { midi.blockBoundKeys = true; });
+        Bindings_ClearHid(4);
+        Check(RemapPanel_TestGamepadOnly(), "gamepad-only Remap hit testing failed");
+        BindingsSnapshot saved;
+        Bindings_Capture(saved);
+        const auto savedProfile = root / "saved-midi-compat.ini";
+        Write(savedProfile, "[HallJoyPersistence]\nSchemaVersion=1\nKind=ProfileSettings\n");
+        BindingsSnapshot reopened;
+        Check(Profile_WriteBindingsSnapshot(savedProfile.c_str(), saved) &&
+              Profile_PrepareIni(savedProfile.c_str(), reopened), "compatibility round trip failed");
+        Check(reopened.midi->enabled && reopened.midi->blockBoundKeys && reopened.midi->keys[4] == 61 &&
+              reopened.midi->port == L"X", "dormant MIDI profile data was lost");
+        Bindings_Apply(beforeMidiTest);
+        result << "gamepad_only_remap_and_dormant_profile_roundtrip=PASS\n";
+#else
+        Check(MidiSettingsPage_TestInteractions(), "MIDI settings interaction/retained viewport test failed");
+        result << "midi_settings_curve_thresholds_scroll_cache_preserves_routes=PASS\n";
+#endif
         Check(halljoy::profiles::test::Run(), "game profile catalog/activation/recovery tests failed");
         Check(ProfilesPage_Test(), "profiles page browse/scroll/selection tests failed");
         Check(CustomPage_TestPrintTree(), "page snapshot (print tree) tests failed");

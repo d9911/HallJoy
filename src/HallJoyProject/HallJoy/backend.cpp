@@ -36,6 +36,13 @@
 #include <ViGEm/Client.h>
 
 #include "backend.h"
+#ifndef HALLJOY_DISABLE_MIDI
+#include "midi_output.h"
+#endif
+#include "analog_observation_snapshot.h"
+#include "output_startup_policy.h"
+#include "runtime_supervisor.h"
+#include "support_log.h"
 #include "alumix104_backend.h"
 #include "native_layout_devices.h"
 #include "analog_key_codes.h"
@@ -49,6 +56,9 @@
 #include "mouse_bind_codes.h"
 #include "backend_curve.h"
 #include "configured_xusb_builder.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "rust_mapping_runtime.h"
+#endif
 #include "provider_v2_controller_shadow.h"
 #include "provider_v2_qualification_model.h"
 #include "xusb_output_adapter.h"
@@ -112,6 +122,11 @@ static void PublishLastReport(int padIndex, const XUSB_REPORT& report)
 }
 
 #if defined(HALLJOY_ANALOG_SIMULATOR)
+void Backend_TestPublishGamepadTesterReport(const XUSB_REPORT& report)
+{
+    PublishLastReport(0, report);
+}
+
 static void TraceSimulatorPipelineReport(const XUSB_REPORT& report)
 {
     using halljoy::analog_simulator::Phase;
@@ -1288,6 +1303,16 @@ bool Backend_EnsureOutputRuntimeHealthy()
         return false;
 
     auto status = g_vigemOutputRuntime.GetStatus();
+    if (status.state == halljoy::vigem_output::OutputRuntimeState::Stopped && status.restartSafe) {
+        static ULONGLONG nextStartMs = 0;
+        const auto now = GetTickCount64();
+        if (now < nextStartMs) return false;
+        nextStartMs = now + 1000;
+        // A missing gamepad driver may have failed before the input/MIDI runtime
+        // started. Keep its retry local rather than tearing down working MIDI.
+        if (!VigemOutput_Start()) return false;
+        status = g_vigemOutputRuntime.GetStatus();
+    }
     if (status.state == halljoy::vigem_output::OutputRuntimeState::Faulted ||
         !status.restartSafe)
     {
@@ -2033,11 +2058,23 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
         if (value >= 0.5f)
             pair.providerDeepTravelFieldMask |= fieldMask;
     };
-    const auto readIntoInput = [&](std::uint16_t hid) {
+    // Realtime owner only (same ownership as report-builder state). Sparse writes
+    // into reusable rows: no full matrix clear/allocation per tick or TLS copies.
+    static std::array<std::array<float,halljoy::keycode::kCount>,25> qualifiedActions{},shadowActions{};
+    const auto readIntoInput = [&](std::uint16_t hid,unsigned action) {
         if (halljoy::keycode::IsSupported(hid))
         {
             ReadFilteredPair(hid, cache, shadowTick,
                 &qualifiedInput.filtered[hid], &shadowInput.filtered[hid]);
+            float q=qualifiedInput.filtered[hid],s=shadowInput.filtered[hid];
+            const float raw=ReadRaw01Cached(hid,cache);
+            const float shadowRaw=shadowTick.eligible && !MouseBind_IsPseudoHid(hid)
+                ?ReadProviderV2ShadowRaw01Cached(hid,cache,shadowTick):raw;
+            if(!MouseBind_IsPseudoHid(hid))BackendCurve_ApplyBindingPair(hid,boundedPad,action,raw,shadowRaw,&q,&s);
+            qualifiedActions[action][hid]=q;shadowActions[action][hid]=s;
+            qualifiedInput.actionFiltered[action]=qualifiedActions[action].data();
+            shadowInput.actionFiltered[action]=shadowActions[action].data();
+            qualifiedInput.buttonThresholds[hid]=shadowInput.buttonThresholds[hid]=BackendCurve_ButtonPressThresholdByHid(hid);
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
             if (hid && !MouseBind_IsPseudoHid(hid)) {
                 const bool block = Settings_GetBlockBoundKeys();
@@ -2054,15 +2091,16 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
         configuration.axes[axis] = Bindings_GetAxisForPad(
             boundedPad, static_cast<Axis>(axis));
         for (const std::uint16_t hid : configuration.axes[axis].minusHids)
-            readIntoInput(hid);
+            readIntoInput(hid,(unsigned)axis*2);
         for (const std::uint16_t hid : configuration.axes[axis].plusHids)
-            readIntoInput(hid);
+            readIntoInput(hid,(unsigned)axis*2+1);
     }
     for (std::size_t trigger = 0; trigger < kTriggerCount; ++trigger)
     {
-        configuration.triggers[trigger] = Bindings_GetTriggerForPad(
+        configuration.triggers[trigger] = Bindings_GetTriggerKeysForPad(
             boundedPad, static_cast<::Trigger>(trigger));
-        readIntoInput(configuration.triggers[trigger]);
+        for (const std::uint16_t hid : configuration.triggers[trigger])
+            readIntoInput(hid, 8u + static_cast<unsigned>(trigger));
     }
     for (std::size_t button = 0; button < kButtonCount; ++button)
     {
@@ -2086,7 +2124,7 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
                 remaining &= remaining - 1u;
                 const std::size_t hid = chunk * 64u + bit;
                 if (hid < halljoy::keycode::kCount)
-                    readIntoInput(static_cast<std::uint16_t>(hid));
+                    readIntoInput(static_cast<std::uint16_t>(hid),10u+(unsigned)button);
             }
         }
     }
@@ -2105,8 +2143,8 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
     }
     for (std::size_t trigger = 0; trigger < kTriggerCount; ++trigger)
     {
-        recordProviderKey(configuration.triggers[trigger],
-            1u << (1u + trigger));
+        for (const std::uint16_t hid : configuration.triggers[trigger])
+            recordProviderKey(hid, 1u << (1u + trigger));
     }
     for (const auto& buttonMask : configuration.buttonMasks)
     {
@@ -2150,14 +2188,19 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
         g_providerV2ShadowReportBuilderState[stateIndex] =
             g_qualifiedReportBuilderState[stateIndex];
     }
-    pair.qualified = halljoy::configured_xusb::BuildReport(configuration,
-        qualifiedInput, g_qualifiedReportBuilderState[stateIndex]);
+#if defined(HALLJOY_RUST_MAPPING)
+    constexpr auto buildFrame = halljoy::rust_mapping_runtime::BuildReport;
+#else
+    constexpr auto buildFrame = halljoy::configured_xusb::BuildReport;
+#endif
+    pair.qualified = buildFrame(configuration, qualifiedInput,
+        g_qualifiedReportBuilderState[stateIndex]);
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
     halljoy::input_path::Add(Settings_GetBlockBoundKeys(), halljoy::input_path::BuiltFrames);
     if (halljoy::provider_v2_shadow::CompareFrames(pair.qualified, {}))
         halljoy::input_path::Add(Settings_GetBlockBoundKeys(), halljoy::input_path::ActiveFrames);
 #endif
-    pair.shadow = halljoy::configured_xusb::BuildReport(configuration,
+    pair.shadow = buildFrame(configuration,
         shadowInput, g_providerV2ShadowReportBuilderState[stateIndex]);
     if (shadowTick.eligible)
     {
@@ -2712,6 +2755,12 @@ bool Backend_Init()
     }
     StabilityTrace_Write(L"INFO", L"backend", L"init.begin");
     DebugLog_Write(L"[backend.init] begin");
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!MidiOutput_Stop()) {
+        g_lastInitIssues.store(BackendInitIssue_Unknown, std::memory_order_release);
+        return false;
+    }
+#endif
     const bool previousOutputStopped = VigemOutput_Stop();
     if (!previousOutputStopped)
     {
@@ -2799,22 +2848,22 @@ bool Backend_Init()
     DebugLog_Write(L"[backend.init] native BeforeUap phase ready=%d", preUapReady ? 1 : 0);
     StabilityTrace_Write(preUapReady ? L"INFO" : L"WARN", L"backend", L"native_phase.start",
         L"phase=before_uap ready=%d", preUapReady ? 1 : 0);
-    // All protocol modules report capability presence through the common catalog.
-    // A validated native route keeps HallJoy usable when optional UAP is absent.
-    const bool nativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
 
 #if defined(HALLJOY_TITAN68_TURBO_DIAGNOSTIC) || defined(HALLJOY_ROG_AZOTH96HE_DIAGNOSTIC)
+    const bool diagnosticNativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
     // These images are bounded HID transport probes, not HallJoy gameplay.
     // Starting the UAP host or ViGEm can fail independently and must never
     // prevent the documented diagnostic transaction from reaching the keyboard.
     StabilityTrace_Write(L"INFO", L"backend", L"diagnostic.transport_only",
-        L"native_ready=%d uap=disabled vigem=disabled", nativeReady ? 1 : 0);
+        L"native_ready=%d uap=disabled vigem=disabled", diagnosticNativeReady ? 1 : 0);
     DebugLog_Write(L"[backend.init] transport-only diagnostic; UAP and ViGEm disabled");
     return preUapReady;
 #endif
 
-    DebugLog_Write(L"[backend.init] wooting_analog_initialise begin");
+    const bool nativeOnly = AnalogHostClient_NativeOnly();
+    if (!nativeOnly)
     {
+        DebugLog_Write(L"[backend.init] wooting_analog_initialise begin");
         halljoy::perf::Scope uapInit("backend.uap_initialise");
         wootingInit = wooting_analog_initialise();
     }
@@ -2822,7 +2871,7 @@ bool Backend_Init()
     // The SDK/plugin now run in an isolated child process. Reinstalling the
     // handler here remains a cheap integrity check for the HallJoy process.
     DebugLog_InstallCrashHandler();
-    if (wootingInit >= 0)
+    if (!nativeOnly && wootingInit >= 0)
     {
         g_wootingReady.store(true, std::memory_order_release);
         SetKeycodeModeWithLog(WootingAnalog_KeycodeType_HID, L"init", 0);
@@ -2841,7 +2890,7 @@ bool Backend_Init()
             DebugLog_Write(L"[backend.init] device snapshot skipped by config");
         }
     }
-    if (wootingInit < 0)
+    if (!nativeOnly && wootingInit < 0)
     {
         switch ((WootingAnalogResult)wootingInit)
         {
@@ -2861,6 +2910,8 @@ bool Backend_Init()
         }
     }
 
+    // A native worker can finish discovery while the isolated SDK is starting.
+    const bool nativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
     if (nativeReady)
     {
         // If a native HID path is up, Wooting SDK is optional.
@@ -2871,12 +2922,39 @@ bool Backend_Init()
             initIssues &= ~BackendInitIssue_Unknown;
     }
 
-    const auto vigemStart = halljoy::perf::Now();
-    const bool vigemStarted = initIssues == BackendInitIssue_None && VigemOutput_Start();
-    halljoy::perf::Span("backend.vigem_start", 0, vigemStart);
-    if (initIssues == BackendInitIssue_None && !vigemStarted)
+    if (nativeOnly)
+    {
+        SupportLog_Event("backend.native_only", 1);
+        halljoy::perf::Mark("backend.native_only");
+    }
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_SetLifecycleWake(&RuntimeSupervisor_NotifyOptionalOutputs);
+    halljoy::observation::wake.store(&RealtimeLoop_NotifyInputChanged,std::memory_order_release);
+    halljoy::observation::captureChanged.store(&AnalogHostClient_SetObservationCapture,std::memory_order_release);
+#endif
+    halljoy::outputs::StartupResult outputs{};
+    if (initIssues == BackendInitIssue_None) {
+        const auto startGamepad = [&] {
+            const auto began = halljoy::perf::Now();
+            const bool ready = VigemOutput_Start();
+            halljoy::perf::Span("backend.vigem_start", 0, began);
+            return ready;
+        };
+#ifdef HALLJOY_DISABLE_MIDI
+        outputs.admitted = outputs.gamepad = startGamepad();
+#else
+        outputs = halljoy::outputs::Start(halljoy::midi::NeedsAnalog(), startGamepad, [] { return MidiOutput_Start(); });
+        if (!outputs.gamepad && outputs.admitted)
+            SupportLog_Event("output.gamepad_unavailable", g_vigemLastErr.load(), SupportLog_Data(1));
+        if (outputs.admitted && !outputs.midi) SupportLog_Event("midi.start_failed", GetLastError());
+#endif
+    }
+    if (initIssues != BackendInitIssue_None)
+        SupportLog_Event("backend.uap_init_failed", initIssues, SupportLog_Protocol(static_cast<std::uint32_t>(wootingInit)));
+    if (initIssues == BackendInitIssue_None && !outputs.admitted)
     {
         const VIGEM_ERROR error = g_vigemLastErr.load(std::memory_order_acquire);
+        SupportLog_Event("backend.gamepad_init_failed", g_virtualPadCount.load(), SupportLog_Protocol(error));
         initIssues |= error == VIGEM_ERROR_BUS_NOT_FOUND
             ? BackendInitIssue_VigemBusMissing
             : BackendInitIssue_Unknown;
@@ -2919,7 +2997,11 @@ bool Backend_Init()
     StabilityTrace_Write(L"INFO", L"backend", L"init.ok",
         L"native_ready=%d uap_result=%d vigem_ok=%d pads=%d", nativeReady ? 1 : 0, wootingInit,
         g_vigemOk.load(std::memory_order_acquire) ? 1 : 0, g_virtualPadCount.load(std::memory_order_acquire));
-    DebugLog_Write(L"[backend.init] success");
+#ifdef HALLJOY_DISABLE_MIDI
+    DebugLog_Write(L"[backend.init] success gamepad_ready=%u", unsigned(outputs.gamepad));
+#else
+    DebugLog_Write(L"[backend.init] success gamepad_ready=%u midi_ready=%u", unsigned(outputs.gamepad), unsigned(outputs.midi));
+#endif
     return true;
 }
 
@@ -2934,6 +3016,9 @@ void Backend_SetRuntimeAdmission(bool admitted) noexcept
 {
     g_runtimeAdmission.store(admitted, std::memory_order_release);
     KeychronOnboard_SetAdmission(admitted);
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!admitted) MidiOutput_Panic();
+#endif
 }
 
 bool Backend_IsRuntimeAdmissionOpen() noexcept
@@ -2945,6 +3030,13 @@ bool Backend_Shutdown()
 {
     StabilityTrace_Write(L"INFO", L"backend", L"shutdown.begin");
     DebugLog_Write(L"[backend] shutdown");
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!MidiOutput_Stop()) {
+        StabilityTrace_WriteCritical(L"ERROR", L"backend", L"shutdown.blocked",
+            L"component=midi-output dependent_cleanup_skipped=1");
+        return false;
+    }
+#endif
     // Pause also runs this shutdown. A K4 parked by pause stays parked so the
     // next resume reopens it without re-enumeration; process exit releases it
     // (AppShutdownNoThrow, after the engine owner stopped).
@@ -3010,6 +3102,9 @@ bool Backend_Shutdown()
 
 void Backend_ResetPublishedStateAfterRealtimeFault() noexcept
 {
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_Panic();
+#endif
 #if defined(HALLJOY_TITAN68_TURBO_DIAGNOSTIC) || defined(HALLJOY_ROG_AZOTH96HE_DIAGNOSTIC)
     // The diagnostic is deliberately transport-only.  In particular, a
     // realtime fault must not cause its recovery path to create a ViGEm
@@ -3066,6 +3161,9 @@ void Backend_ResetPublishedStateAfterRealtimeFault() noexcept
 
 static void Backend_ProfileTransition() noexcept
 {
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_Panic();
+#endif
     ResetPersistentFilteredCache();
     g_qualifiedReportBuilderState = {};
     g_providerV2ShadowReportBuilderState = {};
@@ -3106,6 +3204,17 @@ void Backend_Tick()
         // Monitor only: firmware owns mapping and gamepad output.
         static uint64_t seenFrame=~uint64_t{0},seenCurve=0;
         const auto frame=KeychronOnboard_MonitorGeneration(),curve=BackendCurve_GetGeneration();
+#ifndef HALLJOY_DISABLE_MIDI
+        const auto& midiSource = KeychronOnboard_GetNativeBackendDescriptor();
+        MidiOutput_Tick([](void* context, std::uint16_t hid) -> halljoy::midi::Input {
+            const auto& source = *static_cast<const NativeAnalogBackendDescriptor*>(context);
+            return {source.getMilli(hid), source.isConnected() && source.ownsHid(hid)};
+        }, const_cast<NativeAnalogBackendDescriptor*>(&midiSource),
+        +[](void* context,halljoy::observation::Sink sink) {
+            const auto& source=*static_cast<const NativeAnalogBackendDescriptor*>(context);
+            if(source.isConnected() && source.getObservations) source.getObservations(sink);
+        });
+#endif
         if(frame==seenFrame && curve==seenCurve) return;
         seenFrame=frame;seenCurve=curve;
         const auto& source=KeychronOnboard_GetNativeBackendDescriptor();
@@ -3191,6 +3300,9 @@ void Backend_Tick()
     // native SparkLink/Sayo/addressed backends. This also allows simultaneous rate
     // comparison instead of silently disabling Wooting/Madlions when IROK is present.
     cache.wootingReady = g_wootingReady.load(std::memory_order_acquire);
+#if defined(HALLJOY_RUST_MAPPING)
+    cache.wootingReady = cache.wootingReady && AnalogHostClient_IsInitialised();
+#endif
     cache.mode = (WootingAnalog_KeycodeType)g_keycodeMode.load(std::memory_order_relaxed);
     static uint32_t s_lastHandledKeyEventSeq = 0;
     static ULONGLONG s_lastFullAssistTickMs = 0;
@@ -3226,7 +3338,8 @@ void Backend_Tick()
     ProviderV2ShadowTick providerV2Shadow{};
     bool providerV2Projected = false;
     std::uint64_t providerV2SampleGeneration = 0;
-    auto providerV2Lease = AnalogHostClient_AcquireProviderV2Snapshot();
+    auto providerV2Lease = uapTickCaptured ? AnalogHostClient_AcquireProviderV2Snapshot() :
+        AnalogHostProviderV2ReadLease{};
     const bool providerV2LeaseMatchesDense = uapTickCaptured &&
         providerV2Lease &&
         halljoy::provider_v2_shadow::MatchesCapturedPublication(
@@ -3343,6 +3456,24 @@ void Backend_Tick()
         }
     }
 
+#ifndef HALLJOY_DISABLE_MIDI
+    // MIDI observes raw analog directly, before inversion/curves and independent of pad count/UI.
+    MidiOutput_Tick([](void* context, std::uint16_t hid) -> halljoy::midi::Input {
+        auto& source = *static_cast<HidCache*>(context);
+        if (MouseBind_IsPseudoHid(hid)) return {}; // No digital depth synthesis.
+        const float raw = ReadRaw01Cached(hid, source);
+        const auto& native = ReadNativeCached(hid, source);
+        const bool available = native.owned ||
+            (source.hasAuthoritativeProviderV2 ? source.providerV2Raw.owned.test(hid) :
+             source.wootingReady && g_knownDeviceCount.load(std::memory_order_relaxed) > 0);
+        return {static_cast<int>(std::clamp(std::lround(raw * 1000.f), 0l, 1000l)), available};
+    }, &cache,+[](void*,halljoy::observation::Sink sink) {
+        NativeAnalogBackends_VisitObservations(sink);
+        if(AnalogHostClient_IsInitialised())
+            if(const auto tracker=halljoy::observation::uap.load(std::memory_order_acquire)) tracker->Visit(sink);
+    });
+
+#endif
     // One immutable, deduplicated subscription for both independent consumers.
     const auto tracked = g_trackingSnapshot.load(std::memory_order_acquire);
     const int cnt = tracked ? tracked->count : 0;
@@ -4285,6 +4416,7 @@ void Backend_NotifyDeviceChange()
 {
     if (!g_runtimeAdmission.load(std::memory_order_acquire))
         return;
+    NativeAnalogBackends_RequestDiscovery();
     // The UAP child deliberately has no periodic discovery thread.  Forward
     // topology notifications to its supervisor, which filters UAP source changes before a
     // bounded replacement and never enumerates HID from the UI thread.
@@ -4295,6 +4427,11 @@ void Backend_NotifyDeviceChange()
     // the child is starting. Its owner already detects failures/timeouts and
     // retries with bounded backoff, including after a driver becomes available.
 
+}
+
+bool Backend_IsPhysicalKeyDown(uint16_t hid) noexcept
+{
+    return hid < g_physicalDown.size() && g_physicalDown[hid].load(std::memory_order_relaxed) != 0;
 }
 
 void Backend_NotifyKeyboardEvent(
@@ -4443,6 +4580,7 @@ bool BackendNative_SparkOwnsHid(std::uint16_t hidUsage)
 {
     if (hidUsage == 0 || hidUsage >= kSparkKeyCount || !BackendNative_SparkPresent())
         return false;
+    if(g_sparkModelToken.load()) {bool owned=false;(void)SparkModelValue(hidUsage,&owned);return owned;}
     for (const auto& mapped : g_sparkRowColToHid)
     {
         if (mapped.load(std::memory_order_relaxed) == hidUsage)
@@ -4453,6 +4591,7 @@ bool BackendNative_SparkOwnsHid(std::uint16_t hidUsage)
 
 std::uint16_t BackendNative_SparkGetMilli(std::uint16_t hidUsage)
 {
+    if(g_sparkModelToken.load())return SparkModelValue(hidUsage);
     return hidUsage < g_sparkAnalogMilli.size()
         ? g_sparkAnalogMilli[hidUsage].load(std::memory_order_relaxed)
         : 0;
@@ -4490,6 +4629,9 @@ bool BackendNative_SparkGetSnapshotV2(halljoy::native_analog_snapshot::OutputV1 
         source.ownedHid = owned.data();
         source.codeCount = owned.size();
         source.milli = milli.data();
+        const auto modelToken=g_sparkModelToken.load();
+        const auto* factoryMap = halljoy::sparklink::model_layout::Factory(modelToken);
+        const bool modelRemap=halljoy::native_layout::UsesRemapping(modelToken);
         if (connected)
         {
             int effectiveRows = std::clamp(g_sparkRowCount.load(std::memory_order_relaxed),
@@ -4507,13 +4649,18 @@ bool BackendNative_SparkGetSnapshotV2(halljoy::native_analog_snapshot::OutputV1 
                 {
                     const auto index = static_cast<std::size_t>(row) *
                         kSparkColsPerRow + static_cast<std::size_t>(col);
-                    const std::uint16_t hid = g_sparkRowColToHid[index]
-                        .load(std::memory_order_relaxed);
-                    if (hid != 0)
+                    const auto factory = halljoy::sparklink::model_layout::FactoryHid(factoryMap, index);
+                    if (factoryMap && !factory) continue;
+                    const std::uint16_t hid = factoryMap && !modelRemap
+                        ? factory
+                        :g_sparkRowColToHid[index].load(std::memory_order_relaxed);
+                    if (hid != 0) {
                         owned[hid] = 1;
+                        if(modelToken && index<g_sparkPhysicalMilli.size())milli[hid]=std::max(milli[hid],g_sparkPhysicalMilli[index].load());
+                    }
                 }
             }
-            for (std::size_t hid = 1; hid < milli.size(); ++hid)
+            if(!modelToken)for (std::size_t hid = 1; hid < milli.size(); ++hid)
                 milli[hid] = g_sparkAnalogMilli[hid].load(std::memory_order_relaxed);
         }
         const std::uint64_t after = g_sparkPublicationSequence.load(std::memory_order_acquire);
@@ -4540,6 +4687,7 @@ void BackendNative_SparkTelemetry(NativeAnalogBackendTelemetry* out)
     out->usagePage = g_sparkUsagePage.load(std::memory_order_relaxed);
     out->verifiedLayoutToken = out->connected ? halljoy::sparklink::ExperimentalToken(
         out->vendorId,out->productId,out->usagePage) : 0;
+    if(out->connected && g_sparkRouteOkSeq.load()!=0 && g_sparkModelToken.load())out->verifiedLayoutToken=g_sparkModelToken.load();
     out->usage = kSparkKnownUsage;
     out->mappedKeys = static_cast<std::uint32_t>(SparkActiveRowCount() * kSparkColsPerRow);
     std::uint32_t active = 0;
@@ -4568,7 +4716,8 @@ void BackendNative_SparkTelemetry(NativeAnalogBackendTelemetry* out)
     if (out->connected && halljoy::sparklink::GenericOnly(out->vendorId, out->productId))
     {
         out->connected = ok != 0;
-        out->genericProtocol = out->connected;
+        out->genericProtocol = out->connected &&
+            out->verifiedLayoutToken != halljoy::sparklink::model_layout::Flash75ProToken;
     }
 }
 
@@ -4661,6 +4810,7 @@ const NativeAnalogBackendDescriptor& BackendNative_GetSparkDescriptor()
         &BackendNative_SparkGetMilli,
         &BackendNative_SparkTelemetry,
         &BackendNative_SparkGetSnapshotV2,
+        +[](halljoy::observation::Sink sink) { g_sparkObservation.Visit(sink,&BackendNative_SparkOwnsHid,&BackendNative_SparkGetMilli); },
     };
     return descriptor;
 }
@@ -4695,6 +4845,11 @@ const NativeAnalogBackendDescriptor& BackendNative_GetSayoDescriptor()
         &BackendNative_SayoOwnsHid,
         &BackendNative_SayoGetMilli,
         &BackendNative_SayoTelemetry,
+        nullptr,
+        +[](halljoy::observation::Sink sink) {
+            for(unsigned i=0;i<g_sayoPhysicalMilli.size();++i)
+                g_sayoObservation.Baseline(sink,static_cast<std::uint16_t>(i+1),SayoMappedHid(i),g_sayoPhysicalMilli[i].load());
+        },
     };
     return descriptor;
 }
@@ -4766,3 +4921,5 @@ bool Backend_TestSparkFnPublication() {
 
 void Backend_GetAnalogTelemetry(BackendAnalogTelemetry* out) { CollectAnalogTelemetry(out, false); }
 void Backend_GetAnalogDiagnosticTelemetry(BackendAnalogTelemetry* out) { CollectAnalogTelemetry(out, true); }
+
+#include "sparklink_su75_self_test.h"

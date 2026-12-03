@@ -1,3 +1,5 @@
+#include "ui_language_win32.h"
+#include "support_banner_session.h"
 #include "perf_trace.h"
 #include "ui_activity.h"
 // keyboard_page_main.cpp
@@ -22,9 +24,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <utility>
 
 #include "keyboard_ui.h"
 #include "keyboard_ui_state.h"
+#ifndef HALLJOY_DISABLE_MIDI
+#include "midi_settings_page.h"
+#include "midi_profile.h"
+#endif
 #include "keyboard_ui_internal.h"
 
 #include "keyboard_layout.h"
@@ -40,11 +48,14 @@
 #include "keyboard_support_status.h"
 #include "unsupported_keyboard_catalog.h"
 #include "custom_page_controls.h"
+#include "custom_page_surface.h"
 
 #include "win_util.h"
 #include "app_paths.h"
+#include "ui_font.h"
 #include "ui_theme.h"
 #include "tab_dark.h"
+#include "../../HallJoyRust/include/halljoy_keyboard_window_layout.h"
 #include "profiles_page.h"
 #include "game_profile_service.h"
 #include "tab_transition.h"
@@ -60,9 +71,186 @@
 
 #pragma comment(lib, "Comctl32.lib")
 
+#if defined(HALLJOY_RUST_MAPPING)
+static bool TestWrappedTabs()
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    const HWND host = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+        0, 0, 1100, 300, nullptr, nullptr, instance, nullptr);
+    if (!host) return false;
+    const HWND tab = CreateWindowW(WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | TabDark::LayoutStyle,
+        0, 0, 1100, 300, host, nullptr, instance, nullptr);
+    const HWND selector = tab ? ProfileSelector_Create(host, instance) : nullptr;
+    if (!tab || !selector)
+    {
+        DestroyWindow(host);
+        return false;
+    }
+    UiTheme::ApplyToControl(tab);
+    TabDark::Apply(tab, true);
+    const HFONT nativeFont = reinterpret_cast<HFONT>(SendMessageW(tab, WM_GETFONT, 0, 0));
+    const auto previousLanguage = halljoy::ui_language::Get();
+    const wchar_t* labels[] = {L"Remap", L"Configuration", L"Gamepad Tester", L"Global settings",
+        L"Input Overlay", L"Profiles", L"MIDI settings"};
+    bool ok = true;
+
+    for (unsigned language = 0; language < halljoy::ui_language::count && ok; ++language)
+    {
+        halljoy::ui_language::Set(static_cast<halljoy::ui_language::Language>(language));
+        UiApplyTabLocaleFont(tab, nativeFont, WinUtil_GetDpiForWindowCompat(tab));
+        TabCtrl_DeleteAllItems(tab);
+        for (const wchar_t* label : labels)
+        {
+            TCITEMW item{TCIF_TEXT};
+            item.pszText = const_cast<LPWSTR>(UiText(label));
+            ok &= TabCtrl_InsertItem(tab, TabCtrl_GetItemCount(tab), &item) >= 0;
+        }
+        for (const int width : {1400, 440, 240, 1400})
+        {
+            SetWindowPos(tab, nullptr, 0, 0, WinUtil_ScalePx(tab, width), 300, SWP_NOZORDER | SWP_NOACTIVATE);
+            ProfileSelector_Place(selector, tab, true);
+            const int rows = TabCtrl_GetRowCount(tab);
+            ok &= width == 440 ? (rows == 1 || rows == 2) : rows == (width == 1400 ? 1 : 2);
+            RECT client{}, profile{};
+            GetClientRect(tab, &client);
+            GetWindowRect(selector, &profile);
+            MapWindowPoints(nullptr, tab, reinterpret_cast<POINT*>(&profile), 2);
+            RECT page = client;
+            TabCtrl_AdjustRect(tab, FALSE, &page);
+            ok &= profile.left >= client.left && profile.right <= client.right && profile.bottom <= page.top;
+            RECT previous{};
+            for (int i = 0; i < static_cast<int>(_countof(labels)); ++i)
+            {
+                RECT item{}, overlap{};
+                ok &= TabCtrl_GetItemRect(tab, i, &item) && !IsRectEmpty(&item);
+                ok &= item.right <= client.right && item.bottom <= page.top &&
+                    !IntersectRect(&overlap, &item, &profile) && item.top >= previous.top &&
+                    (item.top > previous.top || item.left >= previous.right);
+                const POINT point{(item.left + item.right) / 2, (item.top + item.bottom) / 2};
+                TCHITTESTINFO hit{point};
+                ok &= TabCtrl_HitTest(tab, &hit) == i;
+                POINT screen = point;
+                ClientToScreen(tab, &screen);
+                ok &= SendMessageW(tab, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTCLIENT;
+                const HWND target = WindowFromPoint(screen);
+                ok &= target == tab;
+                if (target == tab)
+                {
+                    SendMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(point.x, point.y));
+                    SendMessageW(target, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+                }
+                RECT clicked{};
+                ok &= TabCtrl_GetCurSel(tab) == i && TabCtrl_GetItemRect(tab, i, &clicked) &&
+                    EqualRect(&item, &clicked);
+                previous = item;
+            }
+        }
+        ok &= TabCtrl_DeleteItem(tab, _countof(labels) - 1) != FALSE;
+        ProfileSelector_Place(selector, tab, true);
+        ok &= TabCtrl_GetItemCount(tab) == _countof(labels) - 1 && TabCtrl_GetRowCount(tab) == 1;
+    }
+
+    halljoy::ui_language::Set(previousLanguage);
+    DestroyWindow(host);
+    std::printf("TAB_STRIP_WRAP=%s languages=%u\n", ok ? "PASS" : "FAIL", halljoy::ui_language::count);
+    return ok;
+}
+
+bool KeyboardPageMain_TestRustTabStrip()
+{
+    halljoy_ui_compositor_set_enabled_v1(1);
+    return halljoy::test_desktop::RunOnPrivateDesktop(L"HallJoyTabStripPaint", [] {
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TAB_CLASSES};
+        if (!InitCommonControlsEx(&controls)) return false;
+        constexpr int width = 412, height = 145;
+        const HWND tab = CreateWindowW(WC_TABCONTROLW, L"", WS_POPUP | TabDark::LayoutStyle,
+            0, 0, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!tab) return false;
+
+        TabDark::Apply(tab, true);
+        struct Image {
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP bitmap = nullptr;
+            HGDIOBJ original = nullptr;
+            DWORD* pixels = nullptr;
+            Image() {
+                BITMAPINFO info{};
+                info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+                void* bits = nullptr;
+                if (dc) bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (bitmap) original = SelectObject(dc, bitmap);
+                if (original) pixels = static_cast<DWORD*>(bits);
+            }
+            ~Image() {
+                if (original) SelectObject(dc, original);
+                if (bitmap) DeleteObject(bitmap);
+                if (dc) DeleteDC(dc);
+            }
+        };
+        Image reference, rust;
+        bool ok = reference.pixels && rust.pixels;
+        const wchar_t* labels[] = {L"Layout test", L"\u0412\u043a\u043b\u0430\u0434\u043a\u0430", L"Third"};
+        for (const wchar_t* label : labels) {
+            TCITEMW item{};
+            item.mask = TCIF_TEXT;
+            item.pszText = const_cast<LPWSTR>(label);
+            ok &= TabCtrl_InsertItem(tab, TabCtrl_GetItemCount(tab), &item) >= 0;
+        }
+
+        struct Shot { int selected; float camera; int width; RECT damage; };
+        const RECT client{0, 0, width, height};
+        const RECT narrow{0, 0, 166, height};
+        const Shot shots[] = {
+            {0, -1.f, width, client}, {1, 0.42f, width, client}, {2, 1.72f, width, {42, 3, 240, 33}},
+            {-1, -1.f, width, client}, {0, 0.65f, width, {0, 22, width, height}},
+            {2, 1.25f, narrow.right, narrow}, {2, 1.75f, narrow.right, narrow},
+            {0, -1.f, narrow.right, narrow},
+        };
+        static float testCamera;
+        const auto oldIndicator = TabDark::IndicatorSource;
+        TabDark::IndicatorSource = [] { return testCamera; };
+        if (ok) for (const Shot& shot : shots) {
+            testCamera = shot.camera;
+            SetWindowPos(tab, nullptr, 0, 0, shot.width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            TabCtrl_SetCurSel(tab, shot.selected);
+            ok &= TabCtrl_GetRowCount(tab) == (shot.width == width ? 1 : 2);
+            const auto background = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+            FillRect(reference.dc, &client, background);
+            FillRect(rust.dc, &client, background);
+            RECT page{0, 0, shot.width, height};
+            TabCtrl_AdjustRect(tab, FALSE, &page);
+            const int referenceState = SaveDC(reference.dc), rustState = SaveDC(rust.dc);
+            if (!referenceState || !rustState) { ok = false; break; }
+            // The visible page clips the parent tab window's paint DC.
+            ExcludeClipRect(reference.dc, page.left, page.top, page.right, page.bottom);
+            ExcludeClipRect(rust.dc, page.left, page.top, page.right, page.bottom);
+            IntersectClipRect(reference.dc, shot.damage.left, shot.damage.top, shot.damage.right, shot.damage.bottom);
+            TabDark::PaintTabControl(tab, reference.dc);
+            ok &= TabDark::PaintTabControlRust(tab, rust.dc, shot.damage) && GdiFlush();
+            RestoreDC(reference.dc, referenceState);
+            RestoreDC(rust.dc, rustState);
+            if (shot.selected == 0 && shot.camera < 0.f)
+            {
+                RECT last{};
+                ok &= TabCtrl_GetItemRect(tab, TabCtrl_GetItemCount(tab) - 1, &last) != FALSE;
+                const int x = (last.left + last.right) / 2, y = last.bottom - 1;
+                ok &= GetPixel(rust.dc, x, y) == UiTheme::Color_Border() &&
+                    GetPixel(reference.dc, x, y) == UiTheme::Color_Border();
+            }
+            for (int pixel = 0; pixel < width * height && ok; ++pixel)
+                ok = (reference.pixels[pixel] & 0x00ffffff) == (rust.pixels[pixel] & 0x00ffffff);
+        }
+        TabDark::IndicatorSource = oldIndicator;
+        DestroyWindow(tab);
+        return ok && TestWrappedTabs();
+    });
+}
+#endif
+
 static constexpr UINT WM_APP_SYNC_MOUSE_SLOTS = WM_APP + 360;
 static constexpr UINT WM_APP_ANALOG_SOURCE_STATUS_CHANGED = WM_APP + 361;
 static constexpr int kSupportBannerHeightPx = 100;
+static HFONT g_nativeSubTabFont = nullptr;
 static bool Mad68LimitedVisible() { return (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::Mad68DualLimited) != 0; }
 static bool Mix87LimitedVisible() { return (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::Mix87Limited) != 0; }
 static bool CorsairLimitedVisible() { return (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::CorsairVanguard) != 0; }
@@ -71,7 +259,9 @@ static bool CommunicationWarningVisible() { return halljoy::keyboard_support::Ge
 // A supported keyboard was found, but another program (for example its web
 // driver in a browser tab) holds the interface HallJoy must open.
 static bool KeyboardBusyVisible() { return (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::KeyboardBusy) != 0; }
+static bool NuPhyVirtualGamepadVisible() { return (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::NuPhyVirtualGamepad) != 0; }
 static bool AppConflictVisible() { return CommunicationWarningVisible() || KeyboardBusyVisible(); }
+static bool ActionableSupportVisible() { return AppConflictVisible() || NuPhyVirtualGamepadVisible(); }
 // Alumix 68 present but its firmware version was not recognized: the backend
 // withholds the depth path and no analog source is connected.
 static bool Alumix68Unverified() {
@@ -79,7 +269,7 @@ static bool Alumix68Unverified() {
     return (s.frozenModels & halljoy::keyboard_support::RedSquareAlumix68) && !s.analogSourceConnected;
 }
 static bool FrozenSupportVisible() { return AppConflictVisible() || halljoy::keyboard_support::GetStatusSnapshot().frozenModels != 0; }
-static bool ImplementedSupportVisible() { return AppConflictVisible() || (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::ImplementedModels) != 0; }
+static bool ImplementedSupportVisible() { return ActionableSupportVisible() || (halljoy::keyboard_support::GetStatusSnapshot().frozenModels & halljoy::keyboard_support::ImplementedModels) != 0; }
 // A keyboard from the red Sheet rows is connected and nothing else explains the
 // missing analog source: say plainly that it will not be supported.
 static bool UnsupportedVisible() {
@@ -87,86 +277,107 @@ static bool UnsupportedVisible() {
     return s.unsupportedModel && !s.frozenModels && !s.communicationWarning && !s.analogSourceConnected &&
            halljoy::keyboard_support::UnsupportedName(s.unsupportedModel);
 }
-static const wchar_t* UnsupportedTitle() {
-    static wchar_t title[160]{};
-    swprintf_s(title, L"%ls: not supported",
-        halljoy::keyboard_support::UnsupportedName(halljoy::keyboard_support::GetStatusSnapshot().unsupportedModel));
-    return title;
+static std::wstring UnsupportedTitle() {
+    const auto* name = halljoy::keyboard_support::UnsupportedName(
+        halljoy::keyboard_support::GetStatusSnapshot().unsupportedModel);
+    return UiCompose(L"{0}: not supported", {name ? name : L""});
 }
-static constexpr wchar_t kUnsupportedBody[] = L"HallJoy has checked this keyboard: its firmware does not provide analog key travel that HallJoy can use, so this keyboard will not be supported. It keeps working as a normal keyboard.";
-static int SupportBannerHeight() { return FrozenSupportVisible() || UnsupportedVisible() ? 154 : kSupportBannerHeightPx; }
-static const wchar_t* FrozenSupportTitle() {
-    if(Mix87LimitedVisible()) return L"MCHOSE Mix87 III: limited analog";
-    if(Mad68LimitedVisible()) return L"MAD 68 V2 Dual: low-quality firmware analog";
-    if(KeyboardBusyVisible())return L"Keyboard found, but another app is using it";
-    if(CommunicationWarningVisible())return L"Keyboard communication is unstable";
-    if(Alumix68Unverified()) return L"Red Square Alumix 68: unrecognized firmware";
+static const wchar_t* UnsupportedBody() {
+    const auto* name=halljoy::keyboard_support::UnsupportedName(halljoy::keyboard_support::GetStatusSnapshot().unsupportedModel);
+    if(name && wcscmp(name,L"ASUS ROG Falcata")==0)
+        return UiText(L"HallJoy does not support analog input on the reviewed stock firmware (8.00.24). The keyboard still works for normal typing.");
+    if(name && wcscmp(name,L"AULA F75 HE")==0)
+        return UiText(L"No usable analog input was found on the reviewed stock firmware. HallJoy support is unavailable; the keyboard keeps working normally. Research is preserved.");
+    return UiText(L"HallJoy has checked this keyboard: its firmware does not provide analog key travel that HallJoy can use, so this keyboard will not be supported. It keeps working as a normal keyboard.");
+}
+static std::wstring FrozenSupportTitle() {
+    if(Mix87LimitedVisible()) return UiCompose(L"{0}: limited analog", {L"MCHOSE Mix87 III"});
+    if(Mad68LimitedVisible()) return UiCompose(L"{0}: low-quality firmware analog", {L"MAD 68 V2 Dual"});
+    if(NuPhyVirtualGamepadVisible()) return UiText(L"NuPhy: Virtual Gamepad is on");
+    if(KeyboardBusyVisible())return UiText(L"Keyboard HID interface is busy");
+    if(CommunicationWarningVisible())return UiText(L"Keyboard communication is unstable");
+    if(Alumix68Unverified()) return UiCompose(L"{0}: unrecognized firmware", {L"Red Square Alumix 68"});
     using namespace halljoy::keyboard_support;
+    if(GetStatusSnapshot().frozenModels & WomierDepthPending) return UiCompose(L"{0}: waiting for key travel", {L"Womier M68 HE Pro"});
+    if(GetStatusSnapshot().frozenModels & MchoseDepthPending) return UiCompose(L"{0}: waiting for key travel", {L"MCHOSE"});
+    if(GetStatusSnapshot().frozenModels & UrxDepthPending) return UiCompose(L"{0}: waiting for key travel", {L"URX Core 75HE"});
     switch(GetStatusSnapshot().frozenModels) {
-    case RedSquareAlumix68: return L"Red Square Alumix 68: hardware testing incomplete";
-    case Alumix104Research: return L"Alumix 104 Yotei: исследование аналога";
-    case CorsairVanguard: return L"CORSAIR VANGUARD PRO 96: experimental analog";
-    case CorsairVanguardPending: return L"CORSAIR VANGUARD PRO 96: analog not connected";
-    case CorsairK70TklPending: return L"CORSAIR K70 PRO TKL: analog not connected";
-    case FamilyCandidate: return L"Keyboard support is unverified";
-    case NA87: return L"IROK NA87: testing incomplete";
-    case NA87Pro: return L"IROK NA87 Pro: support frozen";
-    case ND75: return L"IROK ND75: support frozen";
-    case Hero84: return L"AULA HERO: hardware testing incomplete";
-    case Mg75Pro: return L"Keyboard: hardware testing incomplete";
-    case Slice75: return L"Chilkey Slice75 HE: hardware testing incomplete";
-    case RongYuan: return L"MonsGeek / EPOMAKER: hardware testing incomplete";
-    case TartarusPro: return L"Tartarus Pro: hardware testing incomplete";
-    case SteelSeriesApex: return L"SteelSeries Apex Pro: hardware testing incomplete";
-    case AtkHex80Family: return L"ATK: hardware testing incomplete";
-    case MchoseFamily: return L"MCHOSE: hardware testing incomplete";
-    case RoyalKludgeHe: return L"Royal Kludge RK68 HE: hardware testing incomplete";
-    case LogitechRapid: return L"Logitech G RAPID: hardware testing incomplete";
-    case MelGeekMade68Air: return L"MelGeek MADE68 Air: hardware testing incomplete";
-    case GenericProtocol: return L"Keyboard not in the list: hardware testing incomplete";
-    case Neo65: return L"Neo65 SONIC HE+: hardware testing incomplete";
-    case SparkLinkV2: return L"Keyboard: hardware testing incomplete";
-    case RongYuanStream: return L"Keyboard: hardware testing incomplete";
-    case AulaRm: return L"AULA: hardware testing incomplete";
-    case GravaStar: return L"GravaStar: hardware testing incomplete";
-    case Ipi: return L"IPI / QBZ: hardware testing incomplete";
-    case Redragon: return L"Redragon: hardware testing incomplete";
-    case NuPhy: return L"NuPhy: compatibility review incomplete";
-    case AttackShark: return L"ATTACK SHARK: testing incomplete";
-    case Azoth96: return L"ROG Azoth 96 HE: support frozen";
-    case X68: return L"Attack Shark X68 HE: support frozen";
-    default: return L"Connected keyboards: support needs testing";
+    case RedSquareAlumix68: return UiCompose(L"{0}: hardware testing incomplete", {L"Red Square Alumix 68"});
+    case Alumix104Research: return UiCompose(L"{0}: analog research", {L"Alumix 104 Yotei"});
+    case CorsairVanguard: return UiCompose(L"{0}: experimental analog", {L"CORSAIR VANGUARD PRO 96"});
+    case CorsairVanguardPending: return UiCompose(L"{0}: analog not connected", {L"CORSAIR VANGUARD PRO 96"});
+    case CorsairK70TklPending: return UiCompose(L"{0}: analog not connected", {L"CORSAIR K70 PRO TKL"});
+    case FamilyCandidate: return UiText(L"Keyboard support is unverified");
+    case NA87: return UiCompose(L"{0}: testing incomplete", {L"IROK NA87"});
+    case NA87Pro: return UiCompose(L"{0}: support frozen", {L"IROK NA87 Pro"});
+    case ND75: return UiCompose(L"{0}: support frozen", {L"IROK ND75"});
+    case Hero84: return UiCompose(L"{0}: hardware testing incomplete", {L"AULA HERO"});
+    case Mg75Pro: return UiCompose(L"{0}: hardware testing incomplete", {UiText(L"Keyboard")});
+    case Slice75: return UiCompose(L"{0}: hardware testing incomplete", {L"Chilkey Slice75 HE"});
+    case RongYuan: return UiCompose(L"{0}: hardware testing incomplete", {L"Akko / MonsGeek / EPOMAKER"});
+    case TartarusPro: return UiCompose(L"{0}: hardware testing incomplete", {L"Tartarus Pro"});
+    case SteelSeriesApex: return UiCompose(L"{0}: hardware testing incomplete", {L"SteelSeries Apex Pro"});
+    case AtkHex80Family: return UiCompose(L"{0}: hardware testing incomplete", {L"ATK"});
+    case MchoseFamily: return UiCompose(L"{0}: hardware testing incomplete", {L"MCHOSE"});
+    case MadlionsNano68Pro: return UiCompose(L"{0}: experimental analog", {L"MADLIONS Nano 68 Pro"});
+    case FuryCubeM30: return UiCompose(L"{0}: experimental analog", {L"FuryCube M30 HE"});
+    case RoyalKludgeHe: return UiCompose(L"{0}: hardware testing incomplete", {L"Royal Kludge RK68 HE"});
+    case LogitechRapid: return UiCompose(L"{0}: hardware testing incomplete", {L"Logitech G RAPID"});
+    case MelGeekMade68Air: return UiCompose(L"{0}: hardware testing incomplete", {L"MelGeek MADE68 Air"});
+    case GenericProtocol: return UiText(L"Keyboard not in the list: hardware testing incomplete");
+    case Neo65: return UiCompose(L"{0}: hardware testing incomplete", {L"Neo65 SONIC HE+"});
+    case SparkLinkV2: return UiCompose(L"{0}: hardware testing incomplete", {UiText(L"Keyboard")});
+    case RongYuanStream: return UiCompose(L"{0}: hardware testing incomplete", {UiText(L"Keyboard")});
+    case AulaRm: return UiCompose(L"{0}: hardware testing incomplete", {L"AULA"});
+    case AulaWin68Standard: return UiCompose(L"{0}: experimental analog", {L"AULA WIN 68 HE"});
+    case GravaStar: return UiCompose(L"{0}: hardware testing incomplete", {L"GravaStar"});
+    case Ipi: return UiCompose(L"{0}: hardware testing incomplete", {L"IPI / QBZ"});
+    case Redragon: return UiCompose(L"{0}: hardware testing incomplete", {L"Redragon"});
+    case NuPhy: return UiCompose(L"{0}: compatibility review incomplete", {L"NuPhy"});
+    case AttackShark: return UiCompose(L"{0}: testing incomplete", {L"ATTACK SHARK"});
+    case Azoth96: return UiCompose(L"{0}: support frozen", {L"ROG Azoth 96 HE"});
+    case X68: return UiCompose(L"{0}: support frozen", {L"Attack Shark X68 HE"});
+    default: return UiText(L"Connected keyboards: support needs testing");
     }
 }
 static const wchar_t* FrozenSupportBody() {
-    if(CorsairLimitedVisible()) return L"Stock firmware 2.8.171; 0.1 mm depth steps. Close CORSAIR WEB HUB and other keyboard apps. Do not recalibrate or change switches/settings while HallJoy is active; pause and resume afterwards. Typing latency and USB behavior still need hardware testing.";
-    if(Mix87LimitedVisible()) return L"Very shallow presses are not reported by this firmware. Analog mode is saved in the keyboard and stays enabled after closing HallJoy.";
-    if(Mad68LimitedVisible()) return L"This firmware has no suitable analog protocol. This is the best available method: shallow input is lost, small changes are delayed, and normal typing is blocked. Exit HallJoy to restore typing.";
-    if(KeyboardBusyVisible())return L"HallJoy found a supported keyboard but cannot open it while another program holds it, such as the keyboard's web driver in a browser tab or a configuration app. Close that tab or app; HallJoy connects automatically.";
-    if(CommunicationWarningVisible())return L"Another app may be interfering. Close keyboard configuration apps and browser configurator tabs, then try again. Keep software required for analog input running. If this continues, check the USB connection.";
+    if(CorsairLimitedVisible()) return UiText(L"Stock firmware 2.8.171; 0.1 mm depth steps. Close CORSAIR WEB HUB and other keyboard apps. Do not recalibrate or change switches/settings while HallJoy is active; pause and resume afterwards. Typing latency and USB behavior still need hardware testing.");
+    if(Mix87LimitedVisible()) return UiText(L"Very shallow presses are not reported by this firmware. Analog mode is saved in the keyboard and stays enabled after closing HallJoy.");
+    if(Mad68LimitedVisible()) return UiText(L"This firmware has no suitable analog protocol. This is the best available method: shallow input is lost, small changes are delayed, and normal typing is blocked. Exit HallJoy to restore typing.");
+    if(NuPhyVirtualGamepadVisible()) return UiText(L"HallJoy is not receiving analog key travel from this keyboard. Turn off Virtual Gamepad in NuPhy IO and reconnect the keyboard.");
+    if(KeyboardBusyVisible())return UiText(L"Windows reported a sharing or lock violation on a keyboard HID interface. HallJoy will retry automatically. The log records where access failed.");
+    if(CommunicationWarningVisible())return UiText(L"Another app may be interfering. Close keyboard configuration apps and browser configurator tabs, then try again. Keep software required for analog input running. If this continues, check the USB connection.");
     const auto models=halljoy::keyboard_support::GetStatusSnapshot().frozenModels;
+    if(models & (halljoy::keyboard_support::WomierDepthPending | halljoy::keyboard_support::MchoseDepthPending | halljoy::keyboard_support::UrxDepthPending))
+        return UiText(L"HallJoy identified your keyboard. Press a key to check analog input. If this message stays on screen, click Open log.");
     if(models & halljoy::keyboard_support::CorsairK70TklPending)
-        return L"HallJoy found the keyboard. The analog check requires stock firmware 1.12.54 and ANSI, ISO or JIS. Open log and send HallJoy.log if it fails to connect.";
+        return UiText(L"HallJoy found the keyboard. The analog check requires stock firmware 1.12.54 and ANSI, ISO or JIS. Open log and send HallJoy.log if it fails to connect.");
     if(models & halljoy::keyboard_support::CorsairVanguardPending)
-        return L"HallJoy found the keyboard but has not validated its firmware, layout, calibration and live sensor data. Open log and send HallJoy.log. Only reviewed firmware 2.8.171 and ANSI/ISO/JIS layouts are admitted.";
+        return UiText(L"HallJoy found the keyboard but has not validated its firmware, layout, calibration and live sensor data. Open log and send HallJoy.log. Only reviewed firmware 2.8.171 and ANSI/ISO/JIS layouts are admitted.");
     if(Alumix68Unverified())
-        return L"Red Square Alumix 68 is connected, but this firmware version is not recognized. Analog input is not enabled to avoid reading the wrong data. Report the HallJoy.log on Discord so this version can be added.";
+        return UiText(L"Red Square Alumix 68 is connected, but this firmware version is not recognized. Analog input is not enabled to avoid reading the wrong data. Report the HallJoy.log on Discord so this version can be added.");
     if(models==halljoy::keyboard_support::Alumix104Research)
-        return L"Клавиатура обнаружена. Аналоговый ввод пока не подтверждён. Нажимайте тестовые буквы; когда заголовок окна попросит лог, закройте HallJoy и отправьте HallJoy.log.";
+        return UiText(L"Keyboard detected. Analog input is not confirmed yet. Press the test keys. When the window title asks for the log, close HallJoy and send HallJoy.log.");
+    if(models & halljoy::keyboard_support::MadlionsNano68Pro)
+        return UiText(L"Tested firmware image: stock v1.08. Close FGG HUB before using HallJoy. Pause HallJoy before changing keyboard settings.");
+    if(models & halljoy::keyboard_support::FuryCubeM30)
+        return UiText(L"Requires the first keyboard profile and reviewed firmware 1.11. Pause HallJoy before changing keyboard settings.");
+    if(models & halljoy::keyboard_support::AulaWin68Standard)
+        return UiText(L"USB analog uses the factory key positions. Close the AULA web configurator before using HallJoy. This model still needs hardware testing.");
     if(models==halljoy::keyboard_support::TartarusPro)
-        return L"Support is enabled; hardware testing is incomplete. Keep Razer Synapse running. HallJoy uses factory key positions; Synapse remaps are not imported.";
+        return UiText(L"Support is enabled; hardware testing is incomplete. Keep Razer Synapse running. HallJoy uses factory key positions; Synapse remaps are not imported.");
     if(models==halljoy::keyboard_support::GenericProtocol)
-        return L"This keyboard is not in HallJoy's list, but it uses a supported protocol, so analog input is enabled. Key positions come from the keyboard itself; range and behavior are not verified. Report it on Discord with HallJoy.log so the model can be added.";
+        return UiText(L"This keyboard is not in HallJoy's list, but it uses a supported protocol, so analog input is enabled. Key positions come from the keyboard itself; range and behavior are not verified. Report it on Discord with HallJoy.log so the model can be added.");
     if(models==halljoy::keyboard_support::NuPhy)
-        return L"The analog report mapping for this firmware is not verified. This model is not yet listed as supported. Report problems on Discord.";
+        return UiText(L"The analog report mapping for this firmware is not verified. This model is not yet listed as supported. Report problems on Discord.");
     if(models==halljoy::keyboard_support::FamilyCandidate)
-        return L"This USB identity is shared by several keyboard models. Exact model support is unverified. Join Discord to help identify and test it.";
+        return UiText(L"This USB identity is shared by several keyboard models. Exact model support is unverified. Join Discord to help identify and test it.");
     constexpr auto available=halljoy::keyboard_support::ImplementedModels;
     if(models && !(models & ~available))
-        return L"Support is implemented; hardware testing is incomplete. Analog range or behavior may need adjustment. Report problems on Discord.";
+        return UiText(L"Support is implemented; hardware testing is incomplete. Analog range or behavior may need adjustment. Report problems on Discord.");
     if(models & available)
-        return L"Some connected keyboards have unverified support and may not work reliably. Other frozen support is unavailable in this build. Join Discord to help test.";
-    return L"Experimental support is frozen and unavailable in this build. Join Discord to help with testing and development.";
+        return UiText(L"Some connected keyboards have unverified support and may not work reliably. Other frozen support is unavailable in this build. Join Discord to help test.");
+    return UiText(L"Experimental support is frozen and unavailable in this build. Join Discord to help with testing and development.");
 }
 // Mouse settings currently work poorly and are disabled in the UI.
 // Keep the implementation as a foundation for future fixes; do not delete it.
@@ -207,6 +418,16 @@ static bool g_canvasOrderDirty = true;
 // labels, enable/visibility state, so it is cached instead of five window
 // queries per key per frame; key-window events mark it dirty.
 static bool g_canvasKeysDirty = true;
+static bool g_rustWindowLayoutEnabled = false;
+static bool g_haveKeyTransform = false;
+static HallJoyKeyTransform g_keyTransform{};
+static std::vector<RECT> g_appliedKeyBounds;
+static std::shared_ptr<const KeyboardLayoutSnapshot> g_previewLayout;
+static std::vector<HallJoyKeyboardHitRegion> g_keyHits;
+static bool g_haveHitTransform = false;
+static HallJoyKeyTransform g_hitTransform{};
+static bool g_previewSizing = false;
+static bool g_previewKeyWindowsHidden = false;
 static void MarkCanvasKeysDirty() { g_canvasKeysDirty = true; }
 
 static void RequestKeyboardCanvasFrame()
@@ -217,6 +438,63 @@ static void RequestKeyboardCanvasFrame()
 extern "C" void KeyboardPageMain_RequestCanvasFrame()
 {
     RequestKeyboardCanvasFrame();
+}
+
+bool KeyboardPageMain_HasSharedPreview()
+{
+    return g_rustWindowLayoutEnabled && g_keyboardCanvas;
+}
+
+bool KeyboardPageMain_UsesHitModel(HWND page)
+{
+    return page && KeyboardPageMain_HasSharedPreview() && g_haveHitTransform &&
+        GetParent(g_keyboardCanvas) == page;
+}
+
+#if defined(HALLJOY_RUST_MAPPING)
+static size_t PreviewHit(POINT point, int snapPx = -1, bool paletteDrop = false)
+{
+    return halljoy_keyboard_hit_test_v1(g_keyHits.data(), g_keyHits.size(),
+        point.x, point.y, snapPx, paletteDrop ? 1u : 0u);
+}
+#endif
+
+bool KeyboardPageMain_FindModelKey(HWND page, POINT screen, int snapPx, bool paletteDrop,
+    uint16_t& hid, RECT& screenBounds)
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    if (!KeyboardPageMain_UsesHitModel(page) || !IsWindowVisible(page)) return false;
+    if (snapPx < 0)
+    {
+        const HWND window = WindowFromPoint(screen);
+        if (window != page && window != g_keyboardCanvas &&
+            std::find(g_keyButtons.begin(), g_keyButtons.end(), window) == g_keyButtons.end() &&
+            std::find(g_mouseButtons.begin(), g_mouseButtons.end(), window) == g_mouseButtons.end())
+            return false;
+    }
+    POINT point = screen;
+    ScreenToClient(page, &point);
+    const auto index = PreviewHit(point, snapPx, paletteDrop);
+    if (index == g_keyHits.size() || g_keyHits[index].hid == 0) return false;
+    hid = static_cast<uint16_t>(g_keyHits[index].hid);
+    screenBounds = g_keyHits[index].bounds;
+    MapWindowPoints(page, nullptr, reinterpret_cast<POINT*>(&screenBounds), 2);
+    return true;
+#else
+    (void)page; (void)screen; (void)snapPx; (void)paletteDrop; (void)hid; (void)screenBounds;
+    return false;
+#endif
+}
+
+bool KeyboardPageMain_GetModelKeyBounds(HWND page, uint16_t hid, RECT& screenBounds)
+{
+    if (!hid || !KeyboardPageMain_UsesHitModel(page) || !IsWindowVisible(page)) return false;
+    const auto key = std::find_if(g_keyHits.rbegin(), g_keyHits.rend(),
+        [hid](const auto& region) { return region.hid == hid; });
+    if (key == g_keyHits.rend()) return false;
+    screenBounds = key->bounds;
+    MapWindowPoints(page, nullptr, reinterpret_cast<POINT*>(&screenBounds), 2);
+    return true;
 }
 
 static bool KeyDrawnByCanvas(HWND button)
@@ -235,85 +513,184 @@ static void ComputeMousePanelRect(HWND hWnd, RECT& outRc);
 static constexpr const char* kDiscordQrRows[] = {
     "11111110100001110001101111111", "10000010101011001000001000001", "10111010010110001011001011101", "10111010111100110000101011101", "10111010011000101010001011101", "10000010001001011101101000001", "11111110101010101010101111111", "00000000101010011100000000000", "10110111001001010011101001011", "01110000011011110111011110001", "10101011001001001000111010110", "01111100100110001001010000001", "10011110001100110101100001100", "11000001101100101100011000111", "10011111000101011011101110111", "01110001001000101011111010010", "10110010101100111111110011010", "00110101011000101100000101110", "10011010011001111100100110100", "00011101101011100101000110100", "01111010010111101101111111100", "00000000101110011000100011111", "11111110110100110111101011010", "10000010111011110010100011011", "10111010001010000100111110101", "10111010111111000101000111010", "10111010100100001000000100101", "10000010000011110000101011010", "11111110111010000101101000010",
 };
-enum class SupportBannerAction { None, Join, Copy, Log, Mix87Mode };
+static void ResizeSubUi(HWND hWnd, bool tabSetChanged = false);
+static halljoy::support_banner::Session g_supportBannerSession{GetTickCount64()};
+static constexpr UINT_PTR kSupportDismissTimer = 3;
+enum class SupportBannerAction { None, Join, Copy, Log, Mix87Mode, Dismiss };
 static constexpr UINT_PTR kMix87ModeTimer = 2;
 static std::uint64_t g_supportLogRequest = 0;
 static ULONGLONG g_supportLogDeadline = 0;
 static constexpr UINT_PTR kSupportLogTimer = 1;
-struct SupportBannerLayout { RECT title{}, body{}, join{}, copy{}, log{}, qr{}, mode{}; };
+struct SupportBannerLayout { RECT title{}, body{}, join{}, copy{}, log{}, qr{}, mode{}, close{}; int height = 0; };
+enum class SupportBannerKind { Prompt, Details, LogOnly, ModeAndLog };
 static SupportBannerAction g_supportBannerHot = SupportBannerAction::None;
 static SupportBannerAction g_supportBannerPressed = SupportBannerAction::None;
-static constexpr wchar_t kSupportPrompt[] = L"Want to help add support for your analogue keyboard?";
+static const wchar_t* SupportPrompt() { return UiText(L"Want to help add support for your analogue keyboard?"); }
 
-static HFONT SupportBanner_Font(HWND hwnd, bool heading)
+static HFONT SupportBanner_Font(UINT dpi, bool heading)
 {
     // Scalable counterpart of the MS Sans Serif GUI font used by HallJoy's
     // native controls. Do not introduce a separate Segoe UI family here.
-    return CreateFontW(-S(hwnd, heading ? 24 : 16), 0, 0, 0,
+    return CreateFontW(-MulDiv(heading ? 24 : 16, dpi, 96), 0, 0, 0,
         heading ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Microsoft Sans Serif");
 }
 
-static SupportBannerLayout SupportBanner_GetLayout(HWND hWnd, const RECT& rc)
+static HFONT SupportBanner_Font(HWND hwnd, bool heading)
 {
-    const int pad = S(hWnd, 16), gap = S(hWnd, 10);
-    const int qrSize = S(hWnd, 94);
-    SupportBannerLayout result{};
-    const int qrTop = (rc.bottom - qrSize) / 2;
-    result.qr = { rc.right - S(hWnd, 10) - qrSize, qrTop, rc.right - S(hWnd, 10), qrTop + qrSize };
-    const int textRight = result.qr.left - pad;
-    result.title = { pad, S(hWnd, 9), textRight, S(hWnd, 40) };
-    const int joinW = S(hWnd, 112), copyW = S(hWnd, 88);
-    HDC dc = GetDC(hWnd);
-    HFONT heading = SupportBanner_Font(hWnd, true);
-    HGDIOBJ previous = heading ? SelectObject(dc, heading) : nullptr;
+    return SupportBanner_Font(WinUtil_GetDpiForWindowCompat(hwnd), heading);
+}
+
+static int SupportBanner_TextWidth(HDC dc, const wchar_t* text)
+{
+    RECT measured{};
+    DrawTextW(dc, text, -1, &measured, DT_SINGLELINE | DT_CALCRECT);
+    return measured.right;
+}
+
+static SupportBannerLayout SupportBanner_Layout(HDC dc, int width, UINT dpi,
+    SupportBannerKind kind, bool dismissible, bool showClose)
+{
+    const auto scale = [dpi](int px) { return MulDiv(px, dpi, 96); };
+    const int pad = scale(16), gap = scale(10), qrSize = scale(94);
+    const int buttonHeight = scale(32);
+    const int closeWidth = dismissible ? scale(34) : 0;
+    const bool prompt = kind == SupportBannerKind::Prompt;
+    const bool hasInvite = prompt || kind == SupportBannerKind::Details;
+
+    const auto deviceDpi = static_cast<unsigned>(GetDeviceCaps(dc, LOGPIXELSY));
+    const HFONT heading = SupportBanner_Font(dpi, true);
+    const HFONT body = SupportBanner_Font(dpi, false);
+    const auto fallback = static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
+    const auto original = SelectObject(dc, UiLocaleFont(heading ? heading : fallback, deviceDpi));
     TEXTMETRICW metrics{};
     GetTextMetricsW(dc, &metrics);
-    // Reserve the complete ascent/descent plus breathing room, independently
-    // of the font mapper and DPI. Never clip descenders to a fixed row height.
-    result.title.bottom = result.title.top + metrics.tmHeight + S(hWnd, 4);
-    if (previous) SelectObject(dc, previous);
+    const int titleBottom = scale(9) + metrics.tmHeight + scale(4);
+
+    // Measure with the same locale substitution and GDI flags as the renderer.
+    SelectObject(dc, UiLocaleFont(body ? body : fallback, deviceDpi));
+    const auto buttonWidth = [&](const wchar_t* title, int minimum) {
+        return std::max(scale(minimum), SupportBanner_TextWidth(dc, title) + scale(24));
+    };
+    const int joinW = hasInvite ? buttonWidth(UiText(L"Join Discord"), 112) : 0;
+    const int copyW = hasInvite ? buttonWidth(UiText(L"Copy link"), 88) : 0;
+    const int logW = buttonWidth(UiText(L"Open log"), 96);
+    const int modeW = kind == SupportBannerKind::ModeAndLog
+        ? std::max(scale(220), SupportBanner_TextWidth(dc, UiText(L"Analog mode")) + scale(38)) : 0;
+    const int promptW = prompt ? SupportBanner_TextWidth(dc, SupportPrompt()) : 0;
+    SelectObject(dc, original);
     if (heading) DeleteObject(heading);
-    HFONT font = SupportBanner_Font(hWnd, false);
-    HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
-    SIZE measured{};
-    GetTextExtentPoint32W(dc, kSupportPrompt, _countof(kSupportPrompt) - 1, &measured);
-    if (old) SelectObject(dc, old);
-    if (font) DeleteObject(font);
-    ReleaseDC(hWnd, dc);
-    const bool inlineButtons = pad + measured.cx + gap + joinW + gap + copyW + gap + S(hWnd, 96) <= textRight;
-    const int bodyTop = std::max(S(hWnd, inlineButtons ? 51 : 39), static_cast<int>(result.title.bottom));
-    result.body = { pad, bodyTop, textRight, bodyTop + S(hWnd, inlineButtons ? 32 : 21) };
-    const int buttonX = inlineButtons ? pad + measured.cx + gap : pad;
-    const int buttonY = inlineButtons ? bodyTop : std::max(S(hWnd, 62), static_cast<int>(result.body.bottom) + S(hWnd, 2));
-    result.join = { buttonX, buttonY, buttonX + joinW, buttonY + S(hWnd, 32) };
-    result.copy = { result.join.right + gap, buttonY, result.join.right + gap + copyW, result.join.bottom };
-    if (inlineButtons) result.body.right = result.join.left - gap;
-    if (FrozenSupportVisible()) {
-        result.body = {pad, result.title.bottom + S(hWnd,4), textRight, S(hWnd,108)};
-        result.join = {pad, S(hWnd,114), pad + joinW, S(hWnd,146)};
-        result.copy = {result.join.right + gap, result.join.top, result.join.right + gap + copyW, result.join.bottom};
+    if (body) DeleteObject(body);
+
+    SupportBannerLayout result{};
+    if (showClose)
+        result.close = {width - scale(34), scale(10), width - scale(6), scale(38)};
+    const int qrRight = width - closeWidth - scale(10);
+    const bool showQr = hasInvite && qrRight - qrSize - 2 * pad >= std::max({joinW, copyW, logW});
+    const int textRight = std::max(pad + 1, (showQr ? qrRight - qrSize : width - closeWidth) - pad);
+    result.title = {pad, scale(9), textRight, titleBottom};
+
+    const bool inlineButtons = prompt && pad + promptW + 3 * gap + joinW + copyW + logW <= textRight;
+    int x = inlineButtons ? pad + promptW + gap : pad;
+    int y = scale(114);
+    if (prompt) {
+        const int bodyTop = std::max(scale(inlineButtons ? 51 : 39), titleBottom);
+        result.body = {pad, bodyTop, inlineButtons ? x - gap : textRight,
+            bodyTop + (inlineButtons ? buttonHeight : scale(21))};
+        y = inlineButtons ? bodyTop : std::max(scale(62), static_cast<int>(result.body.bottom) + scale(2));
+    } else {
+        result.body = {pad, titleBottom + scale(hasInvite ? 4 : 8), textRight, scale(108)};
     }
-    result.log = {result.copy.right + gap, result.copy.top, result.copy.right + gap + S(hWnd,96), result.copy.bottom};
-    if (AppConflictVisible() || UnsupportedVisible()) {
-        result.title.right=rc.right-pad;
-        result.body={pad,result.title.bottom+S(hWnd,8),rc.right-pad,S(hWnd,108)};
-        result.log={pad,S(hWnd,114),pad+S(hWnd,96),S(hWnd,146)};
-        result.join={};result.copy={};result.qr={};
+
+    const auto place = [&](RECT& rect, int size) {
+        if (x != pad && x + size > textRight) {
+            x = pad;
+            y += buttonHeight + gap;
+        }
+        rect = {x, y, std::min(x + size, textRight), y + buttonHeight};
+        x = rect.right + gap;
+    };
+    if (hasInvite) {
+        place(result.join, joinW);
+        place(result.copy, copyW);
     }
-    if (Mix87LimitedVisible()) {
-        result.title.right=rc.right-pad;
-        result.body={pad,result.title.bottom+S(hWnd,8),rc.right-pad,S(hWnd,108)};
-        result.mode={pad,S(hWnd,114),pad+S(hWnd,220),S(hWnd,146)};
-        result.log={result.mode.right+gap,result.mode.top,result.mode.right+gap+S(hWnd,96),result.mode.bottom};
-        result.join={};result.copy={};result.qr={};
+    if (modeW)
+        place(result.mode, modeW);
+    place(result.log, logW);
+    result.height = std::max(scale(prompt ? kSupportBannerHeightPx : 154), static_cast<int>(result.log.bottom) + scale(6));
+    if (showQr) {
+        const int qrTop = (result.height - qrSize) / 2;
+        result.qr = {qrRight - qrSize, qrTop, qrRight, qrTop + qrSize};
     }
     return result;
 }
 
+static SupportBannerLayout SupportBanner_GetLayout(HWND hwnd, int width)
+{
+    const auto kind = Mix87LimitedVisible() ? SupportBannerKind::ModeAndLog :
+        (ActionableSupportVisible() || UnsupportedVisible()) ? SupportBannerKind::LogOnly :
+        FrozenSupportVisible() ? SupportBannerKind::Details : SupportBannerKind::Prompt;
+    const bool dismissible = halljoy::support_banner::Dismissible(halljoy::keyboard_support::GetStatusSnapshot());
+    HDC dc = GetDC(hwnd);
+    const auto result = SupportBanner_Layout(dc, width, WinUtil_GetDpiForWindowCompat(hwnd),
+        kind, dismissible, dismissible && g_supportBannerSession.Ready(GetTickCount64()));
+    ReleaseDC(hwnd, dc);
+    return result;
+}
+
+bool KeyboardUI_TestSupportBannerButtonWidths()
+{
+    using namespace halljoy::ui_language;
+    const auto previousLanguage = Get();
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return false;
+    bool ok = true;
+    for (unsigned language = 0; language < count; ++language) {
+        Set(static_cast<Language>(language));
+        for (const UINT dpi : {96u, 120u, 144u, 192u}) {
+            HFONT font = SupportBanner_Font(dpi, false);
+            if (!font) { ok = false; continue; }
+            const auto previous = SelectObject(dc, UiLocaleFont(font, GetDeviceCaps(dc, LOGPIXELSY)));
+            for (const int logicalWidth : {300, 420, 820, 1100}) {
+                const int width = MulDiv(logicalWidth, dpi, 96);
+                for (const auto kind : {SupportBannerKind::Prompt, SupportBannerKind::Details,
+                        SupportBannerKind::LogOnly, SupportBannerKind::ModeAndLog}) {
+                    const bool dismissible = kind == SupportBannerKind::Details;
+                    const auto layout = SupportBanner_Layout(dc, width, dpi, kind, dismissible, dismissible);
+                    const std::array buttons{std::pair{layout.join, UiText(L"Join Discord")},
+                        std::pair{layout.copy, UiText(L"Copy link")},
+                        std::pair{layout.log, UiText(L"Open log")},
+                        std::pair{layout.mode, UiText(L"Analog mode")}};
+                    const bool hasInvite = kind == SupportBannerKind::Prompt || kind == SupportBannerKind::Details;
+                    ok &= !IsRectEmpty(&layout.log) && (!IsRectEmpty(&layout.join) == hasInvite) &&
+                        (!IsRectEmpty(&layout.copy) == hasInvite) &&
+                        (!IsRectEmpty(&layout.mode) == (kind == SupportBannerKind::ModeAndLog));
+                    for (std::size_t i = 0; i < buttons.size(); ++i) {
+                        const auto& [rect, label] = buttons[i];
+                        if (IsRectEmpty(&rect)) continue;
+                        const int padding = MulDiv(i == 3 ? 38 : 24, dpi, 96);
+                        ok &= rect.right - rect.left >= SupportBanner_TextWidth(dc, label) + padding &&
+                            rect.left >= 0 && rect.right <= width && rect.top >= 0 && rect.bottom < layout.height;
+                        RECT overlap{};
+                        ok &= !IntersectRect(&overlap, &rect, &layout.qr) && !IntersectRect(&overlap, &rect, &layout.close);
+                        for (std::size_t j = 0; j < i; ++j)
+                            ok &= !IntersectRect(&overlap, &rect, &buttons[j].first);
+                    }
+                }
+            }
+            SelectObject(dc, previous);
+            DeleteObject(font);
+        }
+    }
+    DeleteDC(dc);
+    Set(previousLanguage);
+    return ok;
+}
+
 static SupportBannerAction SupportBanner_HitTest(const SupportBannerLayout& layout, POINT point)
 {
+    if (PtInRect(&layout.close, point)) return SupportBannerAction::Dismiss;
     if (PtInRect(&layout.mode, point)) return SupportBannerAction::Mix87Mode;
     if (PtInRect(&layout.log, point)) return SupportBannerAction::Log;
     if (PtInRect(&layout.join, point)) return SupportBannerAction::Join;
@@ -371,6 +748,18 @@ static void DrawSupportQr(Gdiplus::Graphics& g, HWND hWnd, const RECT& tile)
 
 static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == WM_CREATE) {
+        const auto now = GetTickCount64();
+        const auto elapsed = now - g_supportBannerSession.startedAt;
+        if (elapsed < halljoy::support_banner::Session::delayMs)
+            SetTimer(hWnd, kSupportDismissTimer,
+                static_cast<UINT>(halljoy::support_banner::Session::delayMs - elapsed), nullptr);
+    }
+    if (msg == WM_TIMER && wParam == kSupportDismissTimer) {
+        KillTimer(hWnd, kSupportDismissTimer); // One wake-up, including while hidden.
+        InvalidateRect(hWnd, nullptr, FALSE);
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == kSupportLogTimer) {
         const bool ready = SupportLog_CompletedSnapshot() >= g_supportLogRequest;
         if (!ready && GetTickCount64() < g_supportLogDeadline) return 0;
@@ -381,12 +770,12 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             GetSystemDirectoryW(system, _countof(system));
             const auto editor = std::wstring(system) + L"\\notepad.exe";
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(hWnd, L"open", editor.c_str(), argument.c_str(), nullptr, SW_SHOWNORMAL)) > 32) return 0;
-            MessageBoxW(hWnd, L"Could not open the log in Notepad. Use Open HallJoy folder in Global settings.", L"HallJoy", MB_ICONWARNING);
+            MessageBoxW(hWnd, UiText(L"Could not open the log in Notepad. Use Open HallJoy folder in Global settings."), L"HallJoy", MB_ICONWARNING);
         } else {
             wchar_t error[256]{};
             const DWORD errorCode = SupportLog_LastError();
-            if (errorCode) swprintf_s(error, L"Could not save the support log. Windows error: %lu. Please try again.", errorCode);
-            else wcscpy_s(error, L"Saving the support log timed out. Please try again.");
+            if (errorCode) swprintf_s(error, UiText(L"Could not save the support log. Windows error: %lu. Please try again."), errorCode);
+            else wcscpy_s(error, UiText(L"Saving the support log timed out. Please try again."));
             MessageBoxW(hWnd, error, L"HallJoy", MB_ICONWARNING);
         }
         return 0;
@@ -398,7 +787,7 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         if(wParam && Mix87LimitedVisible())SetTimer(hWnd,kMix87ModeTimer,500,nullptr);
         else KillTimer(hWnd,kMix87ModeTimer);
     }
-    if (msg == WM_DESTROY) { KillTimer(hWnd, kSupportLogTimer); KillTimer(hWnd,kMix87ModeTimer); }
+    if (msg == WM_DESTROY) { KillTimer(hWnd, kSupportLogTimer); KillTimer(hWnd,kMix87ModeTimer); KillTimer(hWnd,kSupportDismissTimer); }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_SIZE)
     {
@@ -424,7 +813,7 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         }
         HGDIOBJ oldBitmap = SelectObject(hdc, bitmap);
         {
-        const SupportBannerLayout layout = SupportBanner_GetLayout(hWnd, rc);
+        const SupportBannerLayout layout = SupportBanner_GetLayout(hWnd, rc.right);
         FillRect(hdc, &rc, UiTheme::Brush_PanelBg());
         const int saved = SaveDC(hdc);
         HFONT headingFont = SupportBanner_Font(hWnd, true);
@@ -436,26 +825,37 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             (float)S(hWnd, 8));
         RECT accent{S(hWnd, 1), S(hWnd, 13), S(hWnd, 4), rc.bottom - S(hWnd, 13)};
         CustomPage_DrawRoundRect(g, accent, (FrozenSupportVisible() && !KnownLimitedVisible()) ? (ImplementedSupportVisible() ? RGB(239, 179, 70) : RGB(155, 166, 185)) : RGB(214, 103, 122), (FrozenSupportVisible() && !KnownLimitedVisible()) ? (ImplementedSupportVisible() ? RGB(239, 179, 70) : RGB(155, 166, 185)) : RGB(214, 103, 122), 1.0f);
-        CustomPage_DrawText(hdc, FrozenSupportVisible() ? FrozenSupportTitle() : UnsupportedVisible() ? UnsupportedTitle() : L"No supported analogue keyboard detected", layout.title,
+        CustomPage_DrawText(hdc, FrozenSupportVisible() ? FrozenSupportTitle() : UnsupportedVisible() ? UnsupportedTitle() : std::wstring(UiText(L"No supported analogue keyboard detected")), layout.title,
             (FrozenSupportVisible() && !KnownLimitedVisible()) ? (ImplementedSupportVisible() ? RGB(255, 205, 112) : RGB(210, 218, 230)) : RGB(245, 164, 182), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         SelectObject(hdc, bodyFont ? bodyFont : GetStockObject(SYSTEM_FONT));
-        CustomPage_DrawText(hdc, FrozenSupportVisible() ? FrozenSupportBody() : UnsupportedVisible() ? kUnsupportedBody : kSupportPrompt, layout.body, UiTheme::Color_Text(),
+        CustomPage_DrawText(hdc, FrozenSupportVisible() ? FrozenSupportBody() : UnsupportedVisible() ? UnsupportedBody() : SupportPrompt(), layout.body, UiTheme::Color_Text(),
             FrozenSupportVisible() || UnsupportedVisible() ? DT_LEFT | DT_TOP | DT_WORDBREAK : DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if(Mix87LimitedVisible()) {
             const auto mode=MchoseMix87_GetMode();
             const bool ready=mode.state==Mix87ModeState::Enabled || mode.state==Mix87ModeState::Disabled;
-            CustomPage_DrawCheckbox(g,hdc,hWnd,layout.mode,L"Analog mode",mode.state==Mix87ModeState::Enabled,ready);
+            CustomPage_DrawCheckbox(g,hdc,hWnd,layout.mode,UiText(L"Analog mode"),mode.state==Mix87ModeState::Enabled,ready);
         }
-        CustomPage_DrawButton(g, hdc, layout.log, L"Open log",
+        CustomPage_DrawButton(g, hdc, layout.log, UiText(L"Open log"),
             g_supportBannerHot == SupportBannerAction::Log, g_supportBannerPressed == SupportBannerAction::Log, true);
-        if (!AppConflictVisible() && !Mix87LimitedVisible() && !UnsupportedVisible()) {
-        CustomPage_DrawButton(g, hdc, layout.join, L"Join Discord",
+        if (!ActionableSupportVisible() && !Mix87LimitedVisible() && !UnsupportedVisible()) {
+        CustomPage_DrawButton(g, hdc, layout.join, UiText(L"Join Discord"),
             g_supportBannerHot == SupportBannerAction::Join, g_supportBannerPressed == SupportBannerAction::Join, true);
-        CustomPage_DrawButton(g, hdc, layout.copy, L"Copy link",
+        CustomPage_DrawButton(g, hdc, layout.copy, UiText(L"Copy link"),
             g_supportBannerHot == SupportBannerAction::Copy, g_supportBannerPressed == SupportBannerAction::Copy, true);
         SelectObject(hdc, GetStockObject(SYSTEM_FONT));
-        DrawSupportQr(g, hWnd, layout.qr);
+        if (!IsRectEmpty(&layout.qr)) DrawSupportQr(g, hWnd, layout.qr);
+        }
+        if (!IsRectEmpty(&layout.close)) {
+            const bool hot = g_supportBannerHot == SupportBannerAction::Dismiss;
+            CustomPage_DrawRoundRect(g, layout.close, hot ? RGB(68,55,38) : RGB(53,42,24),
+                hot ? UiTheme::Color_TextMuted() : RGB(140,102,40), static_cast<float>(S(hWnd,5)));
+            Gdiplus::Pen pen(Gdiplus::Color(255,235,235,235), static_cast<float>(S(hWnd,2)));
+            const int inset = S(hWnd,9);
+            const int left=static_cast<int>(layout.close.left)+inset, right=static_cast<int>(layout.close.right)-inset;
+            const int top=static_cast<int>(layout.close.top)+inset, bottom=static_cast<int>(layout.close.bottom)-inset;
+            g.DrawLine(&pen,left,top,right,bottom);
+            g.DrawLine(&pen,right,top,left,bottom);
         }
         RestoreDC(hdc, saved);
         if (headingFont) DeleteObject(headingFont);
@@ -475,7 +875,7 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         RECT rc{}; GetClientRect(hWnd, &rc);
         const POINT point{ static_cast<LONG>(static_cast<short>(LOWORD(lParam))),
             static_cast<LONG>(static_cast<short>(HIWORD(lParam))) };
-        const auto hot = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc), point);
+        const auto hot = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc.right), point);
         if (hot != g_supportBannerHot) { g_supportBannerHot = hot; InvalidateRect(hWnd, nullptr, FALSE); }
         TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, hWnd, 0 };
         TrackMouseEvent(&track);
@@ -498,14 +898,14 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
     {
         POINT point{}; GetCursorPos(&point); ScreenToClient(hWnd, &point);
         RECT rc{}; GetClientRect(hWnd, &rc);
-        const auto hit = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc), point);
+        const auto hit = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc.right), point);
         SetCursor(LoadCursorW(nullptr, hit == SupportBannerAction::None ? IDC_ARROW : IDC_HAND));
         return TRUE;
     }
     if (msg == WM_LBUTTONDOWN)
     {
         RECT rc{}; GetClientRect(hWnd, &rc);
-        g_supportBannerPressed = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc),
+        g_supportBannerPressed = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc.right),
             { static_cast<LONG>(static_cast<short>(LOWORD(lParam))), static_cast<LONG>(static_cast<short>(HIWORD(lParam))) });
         if (g_supportBannerPressed != SupportBannerAction::None) { SetCapture(hWnd); InvalidateRect(hWnd, nullptr, FALSE); }
         return 0;
@@ -516,12 +916,20 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         g_supportBannerPressed = SupportBannerAction::None;
         if (GetCapture() == hWnd) ReleaseCapture();
         RECT rc{}; GetClientRect(hWnd, &rc);
-        const auto hit = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc),
+        const auto hit = SupportBanner_HitTest(SupportBanner_GetLayout(hWnd, rc.right),
             { static_cast<LONG>(static_cast<short>(LOWORD(lParam))), static_cast<LONG>(static_cast<short>(HIWORD(lParam))) });
         InvalidateRect(hWnd, nullptr, FALSE);
         if (pressed == hit && hit != SupportBannerAction::None)
         {
-            if(hit==SupportBannerAction::Mix87Mode) {
+            if (hit == SupportBannerAction::Dismiss) {
+                if (g_supportBannerSession.Dismiss(GetTickCount64(), halljoy::keyboard_support::GetStatusSnapshot())) {
+                    ShowWindow(hWnd, SW_HIDE);
+                    halljoy::tab_transition::InvalidateCache();
+                    ResizeSubUi(GetParent(hWnd));
+                    InvalidateRect(GetParent(hWnd), nullptr, FALSE);
+                }
+            }
+            else if(hit==SupportBannerAction::Mix87Mode) {
                 const auto mode=MchoseMix87_GetMode();
                 (void)MchoseMix87_RequestMode(mode,mode.state!=Mix87ModeState::Enabled);
                 SetTimer(hWnd,kMix87ModeTimer,500,nullptr);
@@ -530,17 +938,17 @@ static LRESULT CALLBACK SupportBannerProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 g_supportLogRequest = SupportLog_RequestSnapshot();
                 g_supportLogDeadline = GetTickCount64() + 12000;
                 if (!SetTimer(hWnd, kSupportLogTimer, 100, nullptr))
-                    MessageBoxW(hWnd, L"Could not open the log. Please try again.", L"HallJoy", MB_ICONWARNING);
+                    MessageBoxW(hWnd, UiText(L"Could not open the log. Please try again."), L"HallJoy", MB_ICONWARNING);
             }
             else if (hit == SupportBannerAction::Copy)
             {
                 if (!SupportBanner_CopyInvite(hWnd))
-                    MessageBoxW(hWnd, L"Could not copy the Discord invite. Please try again.", L"HallJoy", MB_ICONWARNING);
+                    MessageBoxW(hWnd, UiText(L"Could not copy the Discord invite. Please try again."), L"HallJoy", MB_ICONWARNING);
             }
             else if (reinterpret_cast<INT_PTR>(ShellExecuteW(hWnd, L"open", kDiscordInviteUrl,
                 nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
             {
-                MessageBoxW(hWnd, L"Could not open the Discord invite. Please copy the link instead.", L"HallJoy", MB_ICONWARNING);
+                MessageBoxW(hWnd, UiText(L"Could not open the Discord invite. Please copy the link instead."), L"HallJoy", MB_ICONWARNING);
             }
         }
         return 0;
@@ -577,8 +985,8 @@ struct KeyboardViewMetrics
 
 static void ComputeKeyboardViewMetrics(HWND hWnd, KeyboardViewMetrics& out)
 {
-    const KeyDef* keys = KeyboardLayout_Data();
-    int n = KeyboardLayout_Count();
+    const KeyDef* keys = g_previewLayout ? g_previewLayout->keys.data() : KeyboardLayout_Data();
+    const int n = g_previewLayout ? static_cast<int>(g_previewLayout->keys.size()) : KeyboardLayout_Count();
 
     int maxX = 1;
     int maxBottom = KEYBOARD_KEY_H;
@@ -646,21 +1054,32 @@ static void ComputeMousePanelRect(HWND hWnd, RECT& outRc)
 
 // Covers the keyboard and the mouse panel. The input windows sit directly
 // below it; every other sibling (tabs, banner, pause card) stays above.
-static void LayoutKeyboardCanvas(HWND hWnd)
+static void LayoutKeyboardCanvas(HWND hWnd, const KeyboardViewMetrics& m)
 {
     if (!g_keyboardCanvas) return;
     RECT client{};
     GetClientRect(hWnd, &client);
-    KeyboardViewMetrics m{};
-    ComputeKeyboardViewMetrics(hWnd, m);
-    LONG bottom = m.offsetY + m.scaledH;
-    if (g_mouseSlotsVisible && !g_mouseButtons.empty()) {
-        RECT panel{};
-        ComputeMousePanelRect(hWnd, panel);
-        bottom = std::max(bottom, panel.bottom);
-    }
+    RECT mouse{};
+    if (g_mouseSlotsVisible && !g_mouseButtons.empty())
+        ComputeMousePanelRect(hWnd, mouse);
+    LONG bottom = std::max<LONG>(m.offsetY + m.scaledH, mouse.bottom);
     bottom = std::min<LONG>(client.bottom, bottom + S(hWnd, 4));
-    halljoy::keyboard_canvas::Place(g_keyboardCanvas, RECT{ 0, 0, client.right, bottom });
+    RECT bounds{0, 0, client.right, bottom};
+#if defined(HALLJOY_RUST_MAPPING)
+    if (g_rustWindowLayoutEnabled) {
+        const RECT keys{m.offsetX, m.offsetY, m.offsetX + m.scaledW, m.offsetY + m.scaledH};
+        halljoy_keyboard_canvas_bounds_v1(&client, &keys, &mouse, WinUtil_GetDpiForWindowCompat(hWnd), &bounds);
+        RECT current{};
+        if (!GetWindowRect(g_keyboardCanvas, &current))
+            halljoy::keyboard_canvas::Place(g_keyboardCanvas, bounds);
+        else {
+            MapWindowPoints(nullptr, hWnd, reinterpret_cast<POINT*>(&current), 2);
+            if (!EqualRect(&current, &bounds)) halljoy::keyboard_canvas::Place(g_keyboardCanvas, bounds);
+        }
+    }
+    else
+#endif
+        halljoy::keyboard_canvas::Place(g_keyboardCanvas, bounds);
     if (g_canvasOrderDirty) {
         g_canvasOrderDirty = false;
         halljoy::keyboard_canvas::SendToBottom(g_keyboardCanvas);
@@ -671,6 +1090,12 @@ static void LayoutKeyboardCanvas(HWND hWnd)
 
 static void DestroyKeyboardButtons()
 {
+    g_haveKeyTransform = false;
+    g_haveHitTransform = false;
+    g_previewKeyWindowsHidden = false;
+    g_appliedKeyBounds.clear();
+    g_keyHits.clear();
+    g_previewLayout.reset();
     MarkCanvasKeysDirty();
     for (HWND b : g_keyButtons)
     {
@@ -691,6 +1116,7 @@ static void DestroyMouseButtons()
             DestroyWindow(b);
     }
     g_mouseButtons.clear();
+    if (g_haveHitTransform) g_keyHits.resize(g_keyButtons.size());
     for (uint16_t hid : kMouseSlotHids)
     {
         if (halljoy::keycode::IsSupported(hid))
@@ -737,6 +1163,7 @@ static void EnsureMouseButtons(HWND hWnd)
 static void LayoutMouseButtons(HWND hWnd)
 {
     if (g_mouseButtons.empty()) return;
+    MarkCanvasKeysDirty();
 
     RECT panel{};
     ComputeMousePanelRect(hWnd, panel);
@@ -781,6 +1208,22 @@ static void LayoutMouseButtons(HWND hWnd)
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
     if (hdwp) EndDeferWindowPos(hdwp);
+
+    if (KeyboardPageMain_UsesHitModel(hWnd))
+    {
+        const size_t keyboardCount = g_keyButtons.size();
+        g_keyHits.resize(keyboardCount + g_mouseButtons.size());
+        for (size_t i = 0; i < g_mouseButtons.size(); ++i)
+        {
+            RECT actual{};
+            auto& hit = g_keyHits[keyboardCount + i];
+            hit = {};
+            if (!GetWindowRect(g_mouseButtons[i], &actual)) continue;
+            MapWindowPoints(nullptr, hWnd, reinterpret_cast<POINT*>(&actual), 2);
+            hit.bounds = actual;
+            hit.hid = kMouseSlotHids[i];
+        }
+    }
 }
 
 static bool SyncMouseButtonsVisibility(HWND hWnd)
@@ -791,12 +1234,14 @@ static bool SyncMouseButtonsVisibility(HWND hWnd)
     {
         EnsureMouseButtons(hWnd);
         RefreshTrackedHids();
+        RequestKeyboardCanvasFrame();
         return true;
     }
     else if (!want && have)
     {
         DestroyMouseButtons();
         RefreshTrackedHids();
+        RequestKeyboardCanvasFrame();
         return true;
     }
     else if (want && have)
@@ -920,16 +1365,16 @@ static LRESULT CALLBACK PausePreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             SelectObject(dc, state->heading ? state->heading : GetStockObject(SYSTEM_FONT));
             // A failed start is not a pause the user asked for: say so.
             const int startFailure = fault ? 0 : App_EngineStartFailure();
-            CustomPage_DrawText(dc, fault ? L"Restart required" : !PausePreview_CanResume(*state) ? L"Resuming…" :
-                startFailure ? L"Input could not start" : L"HallJoy is paused",
+            CustomPage_DrawText(dc, fault ? UiText(L"Restart required") : !PausePreview_CanResume(*state) ? UiText(L"Resuming…") :
+                startFailure ? UiText(L"Input could not start") : UiText(L"HallJoy is paused"),
                 title, RGB(250, 219, 166), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             RECT detail{ title.left, title.bottom, title.right, rc.bottom - S(hwnd, 14) };
             SelectObject(dc, state->body ? state->body : GetStockObject(SYSTEM_FONT));
-            CustomPage_DrawText(dc, fault ? L"Devices could not be restored" :
-                startFailure == 1 ? L"Retrying automatically" : startFailure == 2 ? L"Click Resume to try again" :
-                L"Input processing is stopped", detail,
+            CustomPage_DrawText(dc, fault ? UiText(L"Devices could not be restored") :
+                startFailure == 1 ? UiText(L"Retrying automatically") : startFailure == 2 ? UiText(L"Click Resume to try again") :
+                UiText(L"Input processing is stopped"), detail,
                 UiTheme::Color_TextMuted(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            CustomPage_DrawButton(g, dc, button, L"Resume", state->hot, state->pressed, PausePreview_CanResume(*state));
+            CustomPage_DrawButton(g, dc, button, UiText(L"Resume"), state->hot, state->pressed, PausePreview_CanResume(*state));
         }
         BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc); EndPaint(hwnd, &ps); return 0;
@@ -984,69 +1429,171 @@ static void SyncPausePreview(HWND parent, bool stateChanged = false) {
     else PausePreview_Timer(g_hPausePreview, *state);
 }
 
+static bool SameKeyTransform(const HallJoyKeyTransform& a, const HallJoyKeyTransform& b)
+{
+    return a.dpi == b.dpi && a.scale == b.scale && a.x == b.x && a.y == b.y;
+}
+
+static RECT ComputeKeyBounds(HWND page, const KeyDef& key, const HallJoyKeyTransform& transform)
+{
+    const int x = KEYBOARD_MARGIN_X + key.x;
+    const int y = KEYBOARD_MARGIN_Y + KeyboardLayout_KeyY(key);
+    const int w = std::max(KEYBOARD_KEY_MIN_DIM, key.w);
+    const int h = std::max(KEYBOARD_KEY_MIN_DIM, key.h);
+#if defined(HALLJOY_RUST_MAPPING)
+    if (g_rustWindowLayoutEnabled)
+    {
+        RECT bounds{};
+        halljoy_keyboard_key_rect_v1(&transform, x, y, w, h, &bounds);
+        return bounds;
+    }
+#endif
+    const auto scale = [&](int px) { return static_cast<int>(std::lround(double(S(page, px)) * transform.scale)); };
+    const int left = transform.x + scale(x);
+    const int top = transform.y + scale(y);
+    return {left, top, left + std::max(8, scale(w)), top + std::max(8, scale(h))};
+}
+
+static bool UpdateHitModel(HWND page, const KeyDef* keys, int count, const HallJoyKeyTransform& transform)
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    if (!KeyboardPageMain_HasSharedPreview() ||
+        (g_haveHitTransform && SameKeyTransform(g_hitTransform, transform))) return false;
+    g_keyHits.resize(count + g_mouseButtons.size());
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& key = keys[i];
+        const RECT bounds = ComputeKeyBounds(page, key, transform);
+        const uint32_t hid = halljoy::keycode::IsSupported(key.hid) ? key.hid : 0;
+        halljoy_keyboard_hit_region_v1(&bounds, key.w, key.h, key.notchW, key.notchY, hid, &g_keyHits[i]);
+    }
+    g_hitTransform = transform;
+    g_haveHitTransform = true;
+    return true;
+#else
+    (void)page; (void)keys; (void)count; (void)transform;
+    return false;
+#endif
+}
+
+static void SetPreviewKeyWindowsHidden(bool hidden)
+{
+    if (g_previewKeyWindowsHidden == hidden) return;
+    g_previewKeyWindowsHidden = hidden;
+    MarkCanvasKeysDirty();
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
+        (hidden ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
+    for (HWND button : g_keyButtons)
+        if (button) SetWindowPos(button, nullptr, 0, 0, 0, 0, flags);
+}
+
 static void LayoutKeyboardButtons(HWND hWnd)
 {
-    const KeyDef* keys = KeyboardLayout_Data();
-    int n = KeyboardLayout_Count();
-    MarkCanvasKeysDirty();
-    LayoutKeyboardCanvas(hWnd);
-    if (!keys || n <= 0 || g_keyButtons.empty()) return;
-
+    halljoy::perf::Scope scope("ui.page.layout_keyboard");
+    const KeyDef* keys = g_previewLayout ? g_previewLayout->keys.data() : KeyboardLayout_Data();
+    const int n = g_previewLayout ? static_cast<int>(g_previewLayout->keys.size()) : KeyboardLayout_Count();
     KeyboardViewMetrics m{};
     ComputeKeyboardViewMetrics(hWnd, m);
+    if (!keys || n <= 0 || g_keyButtons.empty())
+    {
+        LayoutKeyboardCanvas(hWnd, m);
+        return;
+    }
 
-    int cnt = std::min(n, (int)g_keyButtons.size());
+    const HallJoyKeyTransform transform{WinUtil_GetDpiForWindowCompat(hWnd), m.scale, m.offsetX, m.offsetY};
+    const int cnt = std::min(n, (int)g_keyButtons.size());
+    const bool useCanvasLayout = KeyboardPageMain_HasSharedPreview();
+    const bool hitModelChanged = UpdateHitModel(hWnd, keys, cnt, transform);
+    const bool sameNative = g_haveKeyTransform && SameKeyTransform(g_keyTransform, transform);
+    const bool deferNative = g_previewSizing && g_haveHitTransform;
+    if (useCanvasLayout && g_haveKeyTransform && (sameNative || deferNative))
+    {
+        // The modal sizing loop owns the pointer. Park stale input windows
+        // while the canvas and its Rust hit model follow the current width.
+        if (deferNative && !sameNative) SetPreviewKeyWindowsHidden(true);
+        LayoutKeyboardCanvas(hWnd, m);
+        if (!deferNative) SetPreviewKeyWindowsHidden(false);
+        SyncPausePreview(hWnd);
+        if (hitModelChanged)
+        {
+            if (!sameNative) halljoy::perf::Mark("ui.page.key_windows_deferred");
+            RequestKeyboardCanvasFrame();
+        }
+        return;
+    }
+    MarkCanvasKeysDirty();
+    const bool haveBounds = useCanvasLayout && g_haveKeyTransform && g_appliedKeyBounds.size() == size_t(cnt);
+    if (useCanvasLayout) g_appliedKeyBounds.resize(cnt);
+    g_haveKeyTransform = false;
+    const UINT positionFlags =
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW |
+        (g_previewKeyWindowsHidden ? 0u : SWP_SHOWWINDOW);
+
     HDWP hdwp = BeginDeferWindowPos(std::max(1, cnt));
-    bool anyChanged = false;
+    unsigned buttonsMoved = 0;
+    bool positioned = true;
     for (int i = 0; i < cnt; ++i)
     {
         HWND b = g_keyButtons[(size_t)i];
-        if (!b || !IsWindow(b)) continue;
+        if (!b || (!haveBounds && !IsWindow(b)))
+        {
+            positioned = false;
+            continue;
+        }
 
         const auto& k = keys[i];
-        int baseX = S(hWnd, KEYBOARD_MARGIN_X + k.x);
-        int baseY = S(hWnd, KEYBOARD_MARGIN_Y + KeyboardLayout_KeyY(k));
-        int baseW = S(hWnd, std::max(KEYBOARD_KEY_MIN_DIM, k.w));
-        int baseH = S(hWnd, std::max(KEYBOARD_KEY_MIN_DIM, k.h));
+        const RECT next = g_haveHitTransform ? g_keyHits[i].bounds : ComputeKeyBounds(hWnd, k, transform);
+        const int px = next.left, py = next.top, pw = next.right - px, ph = next.bottom - py;
+        RECT current{};
+        if (haveBounds)
+            current = g_appliedKeyBounds[i];
+        else
+        {
+            if (!GetWindowRect(b, &current)) positioned = false;
+            MapWindowPoints(nullptr, hWnd, reinterpret_cast<POINT*>(&current), 2);
+        }
+        // Rectangular key windows are created without an input region. The
+        // notched keys still need their exact native region for hit testing.
+        if (!useCanvasLayout || k.notchW)
+            KeyShape_Set(b, k, pw, ph);
+        if (useCanvasLayout) g_appliedKeyBounds[i] = next;
+        if (EqualRect(&current, &next)) continue;
 
-        int px = m.offsetX + (int)std::lround((double)baseX * m.scale);
-        int py = m.offsetY + (int)std::lround((double)baseY * m.scale);
-        int pw = std::max(8, (int)std::lround((double)baseW * m.scale));
-        int ph = std::max(8, (int)std::lround((double)baseH * m.scale));
-
-        RECT cur{};
-        GetWindowRect(b, &cur);
-        MapWindowPoints(nullptr, hWnd, (LPPOINT)&cur, 2);
-        int cw = cur.right - cur.left;
-        int ch = cur.bottom - cur.top;
-        KeyShape_Set(b, k, pw, ph);
-        if (cur.left == px && cur.top == py && cw == pw && ch == ph)
-            continue;
-
-        anyChanged = true;
+        ++buttonsMoved;
         if (hdwp)
         {
             hdwp = DeferWindowPos(
                 hdwp, b, nullptr, px, py, pw, ph,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_SHOWWINDOW);
+                positionFlags);
+            if (!hdwp) positioned = false;
         }
         else
         {
-            SetWindowPos(
+            if (!SetWindowPos(
                 b, nullptr, px, py, pw, ph,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_SHOWWINDOW);
+                positionFlags))
+                positioned = false;
         }
     }
 
-    if (hdwp)
-        EndDeferWindowPos(hdwp);
+    if (hdwp && !EndDeferWindowPos(hdwp)) positioned = false;
+    g_haveKeyTransform = positioned;
+    g_keyTransform = transform;
 
+    LayoutKeyboardCanvas(hWnd, m);
+    SetPreviewKeyWindowsHidden(false);
     SyncPausePreview(hWnd);
 
-    if (anyChanged)
+    if (buttonsMoved)
     {
-        RedrawWindow(hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        halljoy::perf::Mark("ui.page.key_windows_moved", buttonsMoved);
+        if (useCanvasLayout)
+            RequestKeyboardCanvasFrame();
+        else
+            RedrawWindow(hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
+    else if (hitModelChanged)
+        RequestKeyboardCanvasFrame();
 }
 
 static void RebuildKeyboardButtons(HWND hWnd)
@@ -1056,8 +1603,9 @@ static void RebuildKeyboardButtons(HWND hWnd)
 
     DestroyKeyboardButtons();
 
-    const KeyDef* keys = KeyboardLayout_Data();
-    int n = KeyboardLayout_Count();
+    g_previewLayout = KeyboardLayout_GetSnapshot();
+    const KeyDef* keys = g_previewLayout ? g_previewLayout->keys.data() : KeyboardLayout_Data();
+    const int n = g_previewLayout ? static_cast<int>(g_previewLayout->keys.size()) : KeyboardLayout_Count();
     for (int i = 0; i < n; ++i)
     {
         const auto& k = keys[i];
@@ -1070,6 +1618,7 @@ static void RebuildKeyboardButtons(HWND hWnd)
 
         SetWindowLongPtrW(b, GWLP_USERDATA, (LONG_PTR)k.hid);
         SetWindowSubclass(b, KeyBtnSubclassProc, 1, (DWORD_PTR)k.hid);
+        if (k.generatedUnassignedLabel) UiLabel(b, L"Unassigned");
         g_keyButtons.push_back(b);
         g_canvasOrderDirty = true;
 
@@ -1082,10 +1631,10 @@ static void RebuildKeyboardButtons(HWND hWnd)
 
     DebugLog_Write(L"[ui.keyboard] rebuild keys=%d tracked=%d", n, (int)g_hids.size());
     SyncMouseButtonsVisibility(hWnd);
-    if (!g_mouseButtons.empty())
-        LayoutMouseButtons(hWnd);
     RefreshTrackedHids();
     LayoutKeyboardButtons(hWnd);
+    if (!g_mouseButtons.empty())
+        LayoutMouseButtons(hWnd);
 
     if (!halljoy::keycode::IsSupported(keepSelected) ||
         g_btnByHid[keepSelected] == nullptr)
@@ -1104,6 +1653,29 @@ static void InvalidateKeyByHid(uint16_t hid)
     if (!halljoy::keycode::IsSupported(hid)) return;
     if (HWND b = g_btnByHid[hid])
         InvalidateRect(b, nullptr, FALSE);
+}
+
+// The canvas is mouse-transparent but ChildWindowFromPointEx still returns
+// its HWND. Recognise empty canvas space while respecting shaped key windows
+// and foreground controls.
+static bool IsKeyboardBackgroundClick(HWND page,POINT point) {
+    const HWND child=ChildWindowFromPointEx(page,point,CWP_SKIPINVISIBLE);
+#if defined(HALLJOY_RUST_MAPPING)
+    if (KeyboardPageMain_UsesHitModel(page) && (!child || child == page || child == g_keyboardCanvas))
+        return PreviewHit(point) == g_keyHits.size();
+#endif
+    if(!child || child==page)return true;
+    if(child!=g_keyboardCanvas)return false;
+    auto hitsInput=[&](HWND input) {
+        if(!IsWindow(input) || !(GetWindowLongPtrW(input,GWL_STYLE)&WS_VISIBLE))return false;
+        RECT bounds{};GetWindowRect(input,&bounds);MapWindowPoints(nullptr,page,reinterpret_cast<POINT*>(&bounds),2);
+        if(!PtInRect(&bounds,point))return false;
+        const auto notch=KeyShape_Get(input);
+        return !notch.x || point.x-bounds.left>=notch.x || point.y-bounds.top<notch.y;
+    };
+    for(const auto key:g_keyButtons)if(hitsInput(key))return false;
+    for(const auto key:g_mouseButtons)if(hitsInput(key))return false;
+    return true;
 }
 
 static void SetSelectedHid(uint16_t hid)
@@ -1136,14 +1708,201 @@ static HWND SubPageWindow(int idx)
     default: break;
     }
     if (kProfilesPageEnabled && idx == 5) return ProfilesPage_Window();
-    if (idx == (kProfilesPageEnabled ? 6 : 5)) return g_hPageMouse;
+    if (kMouseSettingsPageEnabled && idx == (kProfilesPageEnabled ? 6 : 5)) return g_hPageMouse;
+#ifndef HALLJOY_DISABLE_MIDI
+    if (idx == 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled)) return g_hPageMidi;
+#endif
     return nullptr;
 }
+
+namespace
+{
+constexpr int kMaxSubPages = 8;
+using LayoutPages = std::array<HWND, kMaxSubPages>;
+
+RECT g_subPageBounds{};
+bool g_haveSubPageBounds = false;
+
+HallJoyKeyboardWindowLayout CalculateWindowLayout(const RECT& client, int keyboardBottom,
+    int bannerHeight, UINT dpi, std::uint32_t displayedPages, bool rust)
+{
+    HallJoyKeyboardWindowLayout result{};
+#if defined(HALLJOY_RUST_MAPPING)
+    if (rust)
+    {
+        halljoy_keyboard_window_layout_v1(&client, keyboardBottom, bannerHeight, dpi, displayedPages, &result);
+        return result;
+    }
+#else
+    (void)rust;
+#endif
+    const auto scale = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+    const int inset = scale(12);
+    const int width = std::max<int>(10, client.right - client.left - scale(24));
+    const int bannerTop = keyboardBottom + scale(8);
+    const int bannerBottom = bannerTop + bannerHeight;
+    const int tabTop = bannerHeight ? bannerBottom + scale(8) : keyboardBottom + inset;
+    const int tabHeight = std::max<int>(10, client.bottom - client.top - tabTop - inset);
+    result.banner = {inset, bannerTop, inset + width, bannerBottom};
+    result.tabs = {inset, tabTop, inset + width, tabTop + tabHeight};
+    result.resize_pages = ~std::uint32_t{0};
+    (void)displayedPages;
+    return result;
+}
+
+void PlaceLayoutWindow(HWND window, const RECT& rect, bool skipIfUnchanged)
+{
+    if (!window) return;
+    if (skipIfUnchanged)
+    {
+        RECT current{};
+        if (GetWindowRect(window, &current))
+        {
+            MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT*>(&current), 2);
+            if (EqualRect(&rect, &current)) return;
+        }
+    }
+    SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void PlaceLayoutPages(const LayoutPages& pages, const RECT& bounds, std::uint32_t mask, bool skipIfUnchanged)
+{
+    for (int i = 0; i < kMaxSubPages; ++i)
+        if (mask & (std::uint32_t{1} << i)) PlaceLayoutWindow(pages[i], bounds, skipIfUnchanged);
+}
+
+std::uint32_t DisplayedLayoutPages(const LayoutPages& pages)
+{
+    std::uint32_t mask = 0;
+    for (int i = 0; i < kMaxSubPages; ++i)
+        if (pages[i] && (GetWindowLongW(pages[i], GWL_STYLE) & WS_VISIBLE))
+            mask |= std::uint32_t{1} << i;
+    return mask;
+}
+
+void PrepareSubPageLayout(HWND page)
+{
+    if (g_rustWindowLayoutEnabled && g_haveSubPageBounds)
+        PlaceLayoutWindow(page, g_subPageBounds, true);
+}
+
+#if defined(HALLJOY_RUST_MAPPING)
+LRESULT CALLBACK CountLayoutSizes(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclass, DWORD_PTR data)
+{
+    if (message == WM_SIZE) ++*reinterpret_cast<unsigned*>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, CountLayoutSizes, subclass);
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+#endif
+} // namespace
+
+#if defined(HALLJOY_RUST_MAPPING)
+void KeyboardPageMain_EnableRustLayout(bool enabled)
+{
+    g_rustWindowLayoutEnabled = enabled;
+}
+
+static bool TestPreviewBoundsDuringResize();
+
+bool KeyboardPageMain_TestRustResize()
+{
+    for (const UINT dpi : {96u, 120u, 144u, 192u})
+        for (const float ratio : {0.33f, 0.75f, 1.f})
+        {
+            const HallJoyKeyTransform metric{dpi, ratio, 12, 8};
+            const auto px = [=](int value) {
+                return static_cast<int>(std::lround(double(MulDiv(value, dpi, 96)) * ratio));
+            };
+            RECT key{};
+            halljoy_keyboard_key_rect_v1(&metric, -8, 24, 44, 37, &key);
+            const RECT expected{12 + px(-8), 8 + px(24),
+                12 + px(-8) + std::max(8, px(44)), 8 + px(24) + std::max(8, px(37))};
+            if (!EqualRect(&key, &expected)) return false;
+        }
+    for (const UINT dpi : {96u, 120u, 144u, 192u})
+        for (const int bannerHeight : {0, 60})
+            for (const RECT client : {RECT{0, 0, 450, 320}, RECT{0, 0, 1200, 900}})
+            {
+                const auto oldLayout = CalculateWindowLayout(client, 190, bannerHeight, dpi, 2, false);
+                const auto rust = CalculateWindowLayout(client, 190, bannerHeight, dpi, 2, true);
+                if (!EqualRect(&oldLayout.tabs, &rust.tabs) || !EqualRect(&oldLayout.banner, &rust.banner) ||
+                    rust.resize_pages != 2) return false;
+            }
+
+    return halljoy::test_desktop::RunOnPrivateDesktop(L"HallJoyWindowLayout", [] {
+        constexpr int count = 6, steps = 64;
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        const HWND root = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_CLIPCHILDREN,
+            0, 0, 1000, 500, nullptr, nullptr, instance, nullptr);
+        if (!root) return false;
+        LayoutPages pages{};
+        unsigned messages[kMaxSubPages]{};
+        unsigned delivered[2]{};
+        uint64_t elapsedUs[2]{};
+        bool ok = true;
+        for (int i = 0; i < count; ++i)
+        {
+            const DWORD style = WS_CHILD | (i == 1 ? WS_VISIBLE : 0);
+            pages[i] = CreateWindowW(L"STATIC", L"", style,
+                0, 0, 100, 100, root, nullptr, instance, nullptr);
+            if (!pages[i] || !SetWindowSubclass(pages[i], CountLayoutSizes, 1, reinterpret_cast<DWORD_PTR>(&messages[i])))
+            {
+                ok = false;
+                break;
+            }
+        }
+
+        RECT expected{};
+        if (ok) for (int path = 0; path < 2; ++path)
+        {
+            const bool rust = path != 0;
+            const RECT initial{4, 24, 500, 300};
+            PlaceLayoutPages(pages, initial, ~std::uint32_t{0}, false);
+            std::fill(std::begin(messages), std::end(messages), 0);
+            const auto start = CustomPageSurface_QpcNow();
+            for (int i = 0; i < steps; ++i)
+            {
+                const RECT client{0, 0, 650 + i, 450};
+                const auto layout = CalculateWindowLayout(client, 160, 0, 96, DisplayedLayoutPages(pages), rust);
+                expected = {4, 24, layout.tabs.right - layout.tabs.left - 4, 300};
+                PlaceLayoutPages(pages, expected, layout.resize_pages, rust);
+            }
+            elapsedUs[path] = CustomPageSurface_QpcToUs(CustomPageSurface_QpcNow() - start);
+            for (unsigned value : messages) delivered[path] += value;
+        }
+        ok &= delivered[0] == count * steps && delivered[1] == steps;
+
+        if (ok)
+        {
+            // A hidden destination receives the latest bounds once, before
+            // its show/capture path, including any geometry-dependent layout.
+            RECT hidden{};
+            GetClientRect(pages[4], &hidden);
+            ok &= hidden.right == 496 && messages[4] == 0;
+            PlaceLayoutWindow(pages[4], expected, true);
+            PlaceLayoutWindow(pages[4], expected, true);
+            GetClientRect(pages[4], &hidden);
+            ok &= hidden.right == expected.right - expected.left && messages[4] == 1;
+            ShowWindow(pages[1], SW_HIDE);
+            ShowWindow(pages[4], SW_SHOWNA);
+            ok &= DisplayedLayoutPages(pages) == (std::uint32_t{1} << 4);
+        }
+        DestroyWindow(root);
+        std::printf("KEYBOARD_WINDOW_RESIZE=%s steps=%d pages=%d legacy_size_messages=%u rust_size_messages=%u "
+            "legacy_us=%llu rust_us=%llu\n", ok ? "PASS" : "FAIL", steps, count, delivered[0], delivered[1],
+            static_cast<unsigned long long>(elapsedUs[0]), static_cast<unsigned long long>(elapsedUs[1]));
+        return ok && TestPreviewBoundsDuringResize();
+    });
+}
+#endif
 
 // Shows exactly the page of tab idx (instant switch, end of a transition).
 static void ApplySubPageVisibility(int idx)
 {
     g_shownSubTab = idx;
+    PrepareSubPageLayout(SubPageWindow(idx));
     if (g_hPageRemap)  ShowWindow(g_hPageRemap, idx == 0 ? SW_SHOW : SW_HIDE);
     if (g_hPageConfig) ShowWindow(g_hPageConfig, idx == 1 ? SW_SHOW : SW_HIDE);
     if (g_hPageTester) ShowWindow(g_hPageTester, idx == 2 ? SW_SHOW : SW_HIDE);
@@ -1152,6 +1911,9 @@ static void ApplySubPageVisibility(int idx)
     if (HWND profiles = ProfilesPage_Window()) ShowWindow(profiles, idx == 5 ? SW_SHOW : SW_HIDE);
     if (g_hPageMouse)  ShowWindow(g_hPageMouse, idx == (kProfilesPageEnabled ? 6 : 5) ? SW_SHOW : SW_HIDE);
 
+#ifndef HALLJOY_DISABLE_MIDI
+    if (g_hPageMidi) ShowWindow(g_hPageMidi, idx == 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled) ? SW_SHOW : SW_HIDE);
+#endif
     if (g_hSubTab) InvalidateRect(g_hSubTab, nullptr, FALSE);
 }
 
@@ -1177,69 +1939,92 @@ static void ShowSubPage(int idx, bool animate = false)
     if (g_hSubTab) InvalidateRect(g_hSubTab, nullptr, FALSE);
 }
 
-static void ResizeSubUi(HWND hWnd)
+static void ResizeSubUi(HWND hWnd, bool tabSetChanged)
 {
     if (!g_hSubTab) return;
 
     RECT rc{};
     GetClientRect(hWnd, &rc);
 
-    int kbBottom = KeyboardBottomPx(hWnd);
-    int x = S(hWnd, 12);
+    halljoy::perf::Scope resizeScope("ui.page.resize_subpages");
+    const int kbBottom = KeyboardBottomPx(hWnd);
+    const UINT dpi = WinUtil_GetDpiForWindowCompat(hWnd);
+    const bool rust = g_rustWindowLayoutEnabled;
+    LayoutPages pages{};
+    for (int i = 0; i < kMaxSubPages; ++i) pages[i] = SubPageWindow(i);
+    const auto displayedPages = rust ? DisplayedLayoutPages(pages) : ~std::uint32_t{0};
+    auto layout = CalculateWindowLayout(rc, kbBottom, 0, dpi, displayedPages, rust);
     const auto supportStatus = halljoy::keyboard_support::GetStatusSnapshot();
-    const bool showBanner = supportStatus.searchCompleted && (!supportStatus.analogSourceConnected || supportStatus.frozenModels != 0 || supportStatus.communicationWarning);
+    const bool showBanner = g_supportBannerSession.Visible(supportStatus);
     static bool previousBanner = false;
     if (showBanner && !previousBanner && halljoy::keyboard_support::ShouldAutoSaveSupportLog(supportStatus)) SupportLog_ReportMissingSource();
     previousBanner = showBanner;
-    const int bannerY = kbBottom + S(hWnd, 8);
     if (g_hSupportBanner)
     {
-        ShowWindow(g_hSupportBanner, showBanner ? SW_SHOW : SW_HIDE);
+        halljoy::perf::Scope bannerScope("ui.page.resize_banner");
+        if (!rust || showBanner != ((GetWindowLongW(g_hSupportBanner, GWL_STYLE) & WS_VISIBLE) != 0))
+            ShowWindow(g_hSupportBanner, showBanner ? SW_SHOW : SW_HIDE);
         if (showBanner)
         {
-            SetWindowPos(g_hSupportBanner, nullptr, x, bannerY, (rc.right - rc.left) - S(hWnd, 24),
-                S(hWnd, SupportBannerHeight()), SWP_NOZORDER);
+            const int bannerWidth = layout.banner.right - layout.banner.left;
+            const int bannerHeight = SupportBanner_GetLayout(g_hSupportBanner, bannerWidth).height;
+            layout = CalculateWindowLayout(rc, kbBottom, bannerHeight, dpi, displayedPages, rust);
+            PlaceLayoutWindow(g_hSupportBanner, layout.banner, rust);
         }
     }
-    int y = showBanner ? bannerY + S(hWnd, SupportBannerHeight() + 8) : kbBottom + S(hWnd, 12);
 
-    int w = (rc.right - rc.left) - S(hWnd, 24);
-    int h = (rc.bottom - rc.top) - y - S(hWnd, 12);
-    if (w < 10) w = 10;
-    if (h < 10) h = 10;
-
-    SetWindowPos(g_hSubTab, nullptr, x, y, w, h, SWP_NOZORDER);
+    {
+        halljoy::perf::Scope tabsScope("ui.page.resize_tab_window");
+        PlaceLayoutWindow(g_hSubTab, layout.tabs, rust);
+    }
 
     RECT tabRc{};
     GetClientRect(g_hSubTab, &tabRc);
     TabCtrl_AdjustRect(g_hSubTab, FALSE, &tabRc);
 
-    int pw = tabRc.right - tabRc.left;
-    int ph = tabRc.bottom - tabRc.top;
-
-    if (g_hPageRemap)
-        SetWindowPos(g_hPageRemap, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-
-    if (g_hPageConfig)
-        SetWindowPos(g_hPageConfig, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-
-    if (g_hPageTester)
-        SetWindowPos(g_hPageTester, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-
-    if (g_hPageGlobal)
-        SetWindowPos(g_hPageGlobal, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-
-    if (g_hPageInputOverlay)
-        SetWindowPos(g_hPageInputOverlay, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-
-    if (HWND profiles = ProfilesPage_Window())
-        SetWindowPos(profiles, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
-    ProfileSelector_Place(g_hProfileSelector, g_hSubTab);
-    if (g_hPageMouse)
-        SetWindowPos(g_hPageMouse, nullptr, tabRc.left, tabRc.top, pw, ph, SWP_NOZORDER);
+    g_subPageBounds = tabRc;
+    g_haveSubPageBounds = true;
+    {
+        halljoy::perf::Scope pageScope("ui.page.resize_visible_content");
+        PlaceLayoutPages(pages, tabRc, layout.resize_pages, rust);
+    }
+    {
+        halljoy::perf::Scope profileScope("ui.page.resize_profile_selector");
+        ProfileSelector_Place(g_hProfileSelector, g_hSubTab, tabSetChanged);
+    }
     halljoy::tab_transition::OnLayout();
 }
 
+#ifndef HALLJOY_DISABLE_MIDI
+// Appended only for explicitly enabled MIDI. Existing tab indices stay stable.
+static void SyncMidiSettingsTab(HWND hWnd)
+{
+    const bool enabled = halljoy::midi::NeedsAnalog();
+    const int index = 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled);
+    if (enabled == (g_hPageMidi != nullptr)) {
+        if (g_hPageMidi) SendMessageW(g_hPageMidi, WM_APP_MIDI_SETTINGS_CHANGED, 0, 0);
+        return;
+    }
+    halljoy::tab_transition::JumpTo(g_activeSubTab);
+    halljoy::tab_transition::Shutdown();
+    if (enabled) {
+        TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<LPWSTR>(UiText(L"MIDI settings"));
+        TabCtrl_InsertItem(g_hSubTab, index, &item);
+        g_hPageMidi = MidiSettingsPage_Create(g_hSubTab, GetModuleHandleW(nullptr));
+    } else {
+        if (g_activeSubTab == index) { TabCtrl_SetCurSel(g_hSubTab, 0); ShowSubPage(0); }
+        TabCtrl_DeleteItem(g_hSubTab, index);
+        DestroyWindow(g_hPageMidi); g_hPageMidi = nullptr;
+    }
+    halljoy::tab_transition::Host host{};
+    host.parent = hWnd; host.tab = g_hSubTab; host.count = TabCtrl_GetItemCount(g_hSubTab);
+    host.page = SubPageWindow; host.prepare = PrepareSubPageLayout; host.commit = ApplySubPageVisibility;
+    halljoy::tab_transition::Initialize(host);
+    ResizeSubUi(hWnd, true);
+    ApplySubPageVisibility(g_activeSubTab);
+}
+
+#endif
 // ----- Right-click unbind on key button + drag bound icon (subclass) -----
 
 static constexpr UINT_PTR KEYDRAG_TIMER_ID = 9101;
@@ -1318,7 +2103,7 @@ static int CollectDisplayedActionsByHid(uint16_t hid, DisplayedKeyIconEntry out[
     }
     if (!hid) return 0;
 
-    int pads = std::clamp(Backend_GetVirtualGamepadCount(), 1, 4);
+    int pads = Backend_GetVirtualGamepadsEnabled() ? std::clamp(Backend_GetVirtualGamepadCount(), 1, 4) : 0;
     int count = 0;
     for (int pad = 0; pad < pads; ++pad)
     {
@@ -1339,6 +2124,15 @@ static int CollectDisplayedActionsByHid(uint16_t hid, DisplayedKeyIconEntry out[
             ++count;
         }
     }
+#ifndef HALLJOY_DISABLE_MIDI
+    const auto midi = halljoy::midi::Get();
+    const unsigned encoded = halljoy::keycode::IsSupported(hid) ? midi->keys[hid] : 0;
+    if (midi->enabled && encoded && count < 4) {
+        if (out) out[count] = {BindingAction_Midi(encoded - 1), 0,
+            RemapIcons_Count() + static_cast<int>(encoded - 1)};
+        ++count;
+    }
+#endif
     return count;
 }
 
@@ -1353,80 +2147,6 @@ static bool FindDisplayedActionByHid(uint16_t hid, BindAction& outAction, int& o
     return true;
 }
 
-static int BuildMiniIconRectsForButton(HWND hBtn, int iconCount, RECT outRects[4])
-{
-    if (!hBtn || !outRects) return 0;
-    iconCount = std::clamp(iconCount, 0, 4);
-    if (iconCount <= 0) return 0;
-
-    RECT rc{};
-    GetClientRect(hBtn, &rc);
-    RECT iconArea = rc;
-    InflateRect(&iconArea, -1, -1);
-
-    int iw = iconArea.right - iconArea.left;
-    int ih = iconArea.bottom - iconArea.top;
-    if (iw <= 10 || ih <= 10) return 0;
-
-    int baseSize = WinUtil_ScalePx(hBtn, (int)Settings_GetBoundKeyIconSizePx());
-    baseSize = std::clamp(baseSize, 8, std::min(iw, ih));
-    int gap = std::clamp(WinUtil_ScalePx(hBtn, 2), 1, 5);
-
-    for (int i = 0; i < 4; ++i) outRects[i] = RECT{};
-
-    if (iconCount == 1)
-    {
-        int size = std::clamp(baseSize, 8, std::min(iw, ih));
-        int x = (iconArea.left + iconArea.right - size) / 2;
-        int y = (iconArea.top + iconArea.bottom - size) / 2;
-        outRects[0] = RECT{ x, y, x + size, y + size };
-        return 1;
-    }
-
-    if (iconCount == 2)
-    {
-        int cellW = std::max(8, (iw - gap) / 2);
-        int size = std::clamp(baseSize, 8, std::min(cellW, ih));
-        int y = iconArea.top + (ih - size) / 2;
-        int x0 = iconArea.left + (cellW - size) / 2;
-        int x1 = iconArea.left + cellW + gap + (cellW - size) / 2;
-        outRects[0] = RECT{ x0, y, x0 + size, y + size };
-        outRects[1] = RECT{ x1, y, x1 + size, y + size };
-        return 2;
-    }
-
-    if (iconCount == 3)
-    {
-        int rowH = std::max(8, (ih - gap) / 2);
-        int topCellW = std::max(8, (iw - gap) / 2);
-        int size = std::clamp(baseSize, 8, std::min(topCellW, rowH));
-        int topY = iconArea.top + (rowH - size) / 2;
-        int x0 = iconArea.left + (topCellW - size) / 2;
-        int x1 = iconArea.left + topCellW + gap + (topCellW - size) / 2;
-        int botY = iconArea.top + rowH + gap + (rowH - size) / 2;
-        int x2 = iconArea.left + (iw - size) / 2;
-        outRects[0] = RECT{ x0, topY, x0 + size, topY + size };
-        outRects[1] = RECT{ x1, topY, x1 + size, topY + size };
-        outRects[2] = RECT{ x2, botY, x2 + size, botY + size };
-        return 3;
-    }
-
-    int cellW = std::max(8, (iw - gap) / 2);
-    int cellH = std::max(8, (ih - gap) / 2);
-    int size = std::clamp(baseSize, 8, std::min(cellW, cellH));
-    for (int i = 0; i < 4; ++i)
-    {
-        int col = i % 2;
-        int row = i / 2;
-        int cellX = iconArea.left + col * (cellW + gap);
-        int cellY = iconArea.top + row * (cellH + gap);
-        int x = cellX + (cellW - size) / 2;
-        int y = cellY + (cellH - size) / 2;
-        outRects[i] = RECT{ x, y, x + size, y + size };
-    }
-    return 4;
-}
-
 static bool HitTestDisplayedIconOnButton(HWND hBtn, uint16_t hid, POINT ptClient, DisplayedKeyIconEntry& outEntry, RECT& outRect)
 {
     outEntry = DisplayedKeyIconEntry{};
@@ -1437,7 +2157,10 @@ static bool HitTestDisplayedIconOnButton(HWND hBtn, uint16_t hid, POINT ptClient
     if (count <= 0) return false;
 
     RECT rects[4]{};
-    int rectCount = BuildMiniIconRectsForButton(hBtn, count, rects);
+    RECT key{};
+    if (!GetClientRect(hBtn, &key)) return false;
+    const int rectCount = KeyboardRender_BoundIconHitRects(key, KeyShape_Get(hBtn),
+        WinUtil_GetDpiForWindowCompat(hBtn), count, rects);
     if (rectCount <= 0) return false;
 
     for (int i = 0; i < rectCount && i < count; ++i)
@@ -1588,6 +2311,7 @@ static bool SwapFly_EnsureSurface(HWND hwndForDpi)
 
 static int FindIconIdxForAction(BindAction a)
 {
+    if (BindingAction_IsMidi(a)) return RemapIcons_Count() + BindingAction_MidiAddress(a);
     int n = RemapIcons_Count();
     for (int i = 0; i < n; ++i)
         if (RemapIcons_Get(i).action == a) return i;
@@ -2150,6 +2874,9 @@ static bool KeyDrag_TryPickTargetKey(HWND hPage, POINT ptScreen, uint16_t& outHi
 {
     outHid = 0;
     outRc = RECT{};
+    if (KeyboardPageMain_UsesHitModel(hPage))
+        return KeyboardPageMain_FindModelKey(hPage, ptScreen, -1, false, outHid, outRc) ||
+            KeyboardPageMain_FindModelKey(hPage, ptScreen, S(hPage, 42), false, outHid, outRc);
 
     HWND w = WindowFromPoint(ptScreen);
     if (w)
@@ -2597,7 +3324,7 @@ static LRESULT CALLBACK KeyBtnSubclassProc(HWND hBtn, UINT msg, WPARAM wParam, L
                 KeyDel_Start(hPage, hBtn, iconIdx, padIndex);
 
                 // Logical unbind happens immediately (visual is handled by overlay ghost)
-                if (pickedSpecific)
+                if (pickedSpecific || BindingAction_IsMidi(act))
                     BindingActions_RemoveFromPad(padIndex, act, hid);
                 else
                     Bindings_ClearHidForPad(padIndex, hid);
@@ -2653,6 +3380,41 @@ static LRESULT CALLBACK KeyBtnSubclassProc(HWND hBtn, UINT msg, WPARAM wParam, L
 }
 
 #if defined(HALLJOY_ANALOG_SIMULATOR)
+bool KeyboardUI_TestSupportDismissal()
+{
+    using namespace halljoy::keyboard_support;
+    const auto savedStatus = GetStatusSnapshot();
+    const auto savedSession = g_supportBannerSession;
+    SetSearchObservation(true, true, GenericProtocol);
+    WNDCLASSW wc{}; wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = SupportBannerProc; wc.lpszClassName = L"HallJoySupportDismissTest";
+    RegisterClassW(&wc);
+    HWND host = CreateWindowW(L"STATIC", L"", WS_POPUP, 0,0,900,300,nullptr,nullptr,wc.hInstance,nullptr);
+    HWND card = CreateWindowW(wc.lpszClassName,L"",WS_CHILD|WS_VISIBLE,0,0,850,154,host,nullptr,wc.hInstance,nullptr);
+    bool ok = host && card;
+    RECT rc{}; GetClientRect(card,&rc);
+    g_supportBannerSession = {GetTickCount64()};
+    auto layout = SupportBanner_GetLayout(card,rc.right);
+    ok &= IsRectEmpty(&layout.close) != FALSE;
+    g_supportBannerSession.startedAt = GetTickCount64()-60000;
+    layout = SupportBanner_GetLayout(card,rc.right);
+    ok &= !IsRectEmpty(&layout.close) && layout.close.left > layout.qr.right && layout.close.right <= rc.right;
+    const auto center = MAKELPARAM((layout.close.left+layout.close.right)/2,(layout.close.top+layout.close.bottom)/2);
+    SendMessageW(card,WM_LBUTTONDOWN,MK_LBUTTON,center);
+    SendMessageW(card,WM_CANCELMODE,0,0);
+    SendMessageW(card,WM_LBUTTONUP,0,center);
+    ok &= !g_supportBannerSession.dismissed;
+    SendMessageW(card,WM_LBUTTONDOWN,MK_LBUTTON,center);
+    SendMessageW(card,WM_LBUTTONUP,0,center);
+    ok &= g_supportBannerSession.dismissed && !(GetWindowLongW(card,GWL_STYLE)&WS_VISIBLE);
+    DestroyWindow(host);
+    g_supportBannerSession = savedSession;
+    g_supportBannerHot = g_supportBannerPressed = SupportBannerAction::None;
+    SetSearchObservation(savedStatus.searchCompleted,savedStatus.analogSourceConnected,savedStatus.frozenModels,
+        savedStatus.communicationWarning,savedStatus.unsupportedModel);
+    return ok;
+}
+
 bool KeyboardUI_TestPausePreview()
 {
     // Called from the existing private-desktop suite, never the user's desktop.
@@ -2773,6 +3535,7 @@ static void DrawDropHoverOutline(const DRAWITEMSTRUCT* dis)
 struct CanvasKey
 {
     HWND button = nullptr;
+    int modelIndex = -1;
     RECT rc{};          // page coordinates
     POINT notch{};
     UINT dpi = 96;
@@ -2789,8 +3552,8 @@ static std::array<uint16_t, halljoy::keycode::kCount> g_canvasDrawnMilli = [] {
     values.fill(0xFFFF);
     return values;
 }();
-static ULONGLONG g_canvasLastValueChange = 0;
-static constexpr ULONGLONG kCanvasLiveHoldMs = 150;
+static DWORD g_canvasLastValueChange = 0;
+static constexpr DWORD kCanvasLiveHoldMs = 150;
 
 static void RefreshCanvasKeys(HWND page)
 {
@@ -2798,26 +3561,113 @@ static void RefreshCanvasKeys(HWND page)
     g_canvasKeysDirty = false;
     g_canvasKeys.clear();
     g_canvasKeys.reserve(g_keyButtons.size() + g_mouseButtons.size());
-    const auto add = [&](HWND button) {
+    const auto add = [&](HWND button, int modelIndex) {
         // Own WS_VISIBLE only: the canvas is not drawn while the page is hidden.
-        if (!button || !IsWindow(button) || !(GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE)) return;
+        const bool drawsFromModel = modelIndex >= 0 && g_previewKeyWindowsHidden;
+        if (!button || !IsWindow(button) ||
+            (!drawsFromModel && !(GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE))) return;
         CanvasKey key{};
         key.button = button;
-        GetWindowRect(button, &key.rc);
-        MapWindowPoints(nullptr, page, reinterpret_cast<POINT*>(&key.rc), 2);
-        key.notch = KeyShape_Get(button);
+        key.modelIndex = modelIndex;
+        if (modelIndex < 0)
+        {
+            GetWindowRect(button, &key.rc);
+            MapWindowPoints(nullptr, page, reinterpret_cast<POINT*>(&key.rc), 2);
+            key.notch = KeyShape_Get(button);
+        }
         key.dpi = WinUtil_GetDpiForWindowCompat(button);
         key.hid = (uint16_t)GetWindowLongPtrW(button, GWLP_USERDATA);
         key.enabled = IsWindowEnabled(button) != FALSE;
         GetWindowTextW(button, key.label, 63);
         g_canvasKeys.push_back(key);
     };
-    for (HWND b : g_keyButtons) add(b);
-    for (HWND b : g_mouseButtons) add(b);
+    const bool haveModel = KeyboardPageMain_UsesHitModel(page);
+    for (size_t i = 0; i < g_keyButtons.size(); ++i)
+        add(g_keyButtons[i], haveModel && i < g_keyHits.size() ? static_cast<int>(i) : -1);
+    for (HWND b : g_mouseButtons) add(b, -1);
 }
 
+#if defined(HALLJOY_RUST_MAPPING)
+static bool TestPreviewBoundsDuringResize()
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    const HWND host = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+        0, 0, 1100, 720, nullptr, nullptr, instance, nullptr);
+    if (!host) return false;
+
+    const bool previousRustLayout = std::exchange(g_rustWindowLayoutEnabled, true);
+    auto layout = std::make_shared<KeyboardLayoutSnapshot>();
+    layout->keys = {{L"A", 4, 0, 0, 40}, {L"Enter", 40, 4, 900, 70, 90, -1, 25, 45}};
+    g_previewLayout = layout;
+    g_keyboardCanvas = halljoy::keyboard_canvas::Create(host, nullptr, nullptr);
+    for (const KeyDef& key : layout->keys)
+        g_keyButtons.push_back(CreateWindowW(L"BUTTON", key.label, WS_CHILD | BS_OWNERDRAW,
+            0, 0, 0, 0, host, nullptr, instance, nullptr));
+    g_canvasOrderDirty = true;
+
+    const auto setWidth = [&](int width) {
+        SetWindowPos(host, nullptr, 0, 0, width, 720, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutKeyboardButtons(host);
+    };
+    const auto bounds = [host](HWND window) {
+        RECT rect{};
+        GetWindowRect(window, &rect);
+        MapWindowPoints(nullptr, host, reinterpret_cast<POINT*>(&rect), 2);
+        return rect;
+    };
+    const HWND enter = g_keyButtons.back();
+    bool ok = g_keyboardCanvas && g_keyButtons.front() && enter;
+    if (ok)
+    {
+        setWidth(600);
+        const RECT narrowCanvas = bounds(g_keyboardCanvas);
+        const RECT narrowKey = bounds(enter);
+        setWidth(1100);
+        const RECT wideKey = bounds(enter);
+        ok &= wideKey.bottom > narrowCanvas.bottom;
+
+        g_previewSizing = true;
+        setWidth(600);
+        const RECT liveCanvas = bounds(g_keyboardCanvas);
+        const RECT liveKey = bounds(enter);
+        RECT client{};
+        GetClientRect(host, &client);
+        const auto pageLayout = CalculateWindowLayout(
+            client, KeyboardBottomPx(host), 0, WinUtil_GetDpiForWindowCompat(host), 0, true);
+        ok &= EqualRect(&liveCanvas, &narrowCanvas) && liveCanvas.bottom <= pageLayout.tabs.top;
+        ok &= EqualRect(&liveKey, &wideKey) && !IsWindowVisible(enter);
+        RefreshCanvasKeys(host);
+        ok &= g_canvasKeys.size() == layout->keys.size();
+
+        // Returning to the original width also has to restore native input.
+        setWidth(1100);
+        g_previewSizing = false;
+        LayoutKeyboardButtons(host);
+        const RECT restoredKey = bounds(enter);
+        ok &= IsWindowVisible(enter) && EqualRect(&restoredKey, &wideKey);
+
+        g_previewSizing = true;
+        setWidth(600);
+        g_previewSizing = false;
+        LayoutKeyboardButtons(host);
+        const RECT committedKey = bounds(enter);
+        ok &= IsWindowVisible(enter) && EqualRect(&committedKey, &narrowKey);
+    }
+
+    DestroyKeyboardButtons();
+    DestroyWindow(host);
+    g_keyboardCanvas = nullptr;
+    g_hPausePreview = nullptr;
+    g_canvasKeys.clear();
+    g_canvasOrderDirty = true;
+    g_rustWindowLayoutEnabled = previousRustLayout;
+    std::printf("KEYBOARD_PREVIEW_RESIZE_BOUNDS=%s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 // Returns true when the key's displayed analog value changed since it was last drawn.
-static bool DrawCanvasButton(ID2D1RenderTarget* rt, const CanvasKey& cached)
+static bool DrawCanvasButton(ID2D1RenderTarget* rt, const CanvasKey& cached, DWORD now)
 {
     const uint16_t hid = cached.hid;
     const uint16_t milli = halljoy::keycode::IsSupported(hid) ? BackendUI_GetAnalogMilli(hid) : 0;
@@ -2842,6 +3692,13 @@ static bool DrawCanvasButton(ID2D1RenderTarget* rt, const CanvasKey& cached)
     key.dpi = cached.dpi;
     key.rc = cached.rc;
     key.notch = cached.notch;
+    if (cached.modelIndex >= 0)
+    {
+        const auto& region = g_keyHits[static_cast<size_t>(cached.modelIndex)];
+        key.rc = region.bounds;
+        key.notch = {region.notch_x, region.notch_y};
+        key.dpi = g_hitTransform.dpi;
+    }
     key.hid = hid;
     key.actualHid = hid;
     key.label = cached.label;
@@ -2850,7 +3707,7 @@ static bool DrawCanvasButton(ID2D1RenderTarget* rt, const CanvasKey& cached)
     key.disabled = !cached.enabled;
     key.dropHover = hid != 0 && hid == g_dragHoverHid;
     key.v01 = hid != 0 ? static_cast<float>(milli) / 1000.0f : 0.0f; // same value as KeyboardRender_ReadAnalog01
-    KeyboardRender_DrawKeyD2D(rt, key);
+    KeyboardRender_DrawKeyD2D(rt, key, now);
     if (suppressDraggedMiniIcon) KeyboardRender_ClearSuppressedBinding();
     return valueChanged;
 }
@@ -2858,6 +3715,7 @@ static bool DrawCanvasButton(ID2D1RenderTarget* rt, const CanvasKey& cached)
 // Whole keyboard view in page coordinates: background, mouse panel, keys.
 static bool PaintKeyboardCanvas(HWND canvas, ID2D1RenderTarget* rt, void*)
 {
+    const DWORD now = KeyboardRender_AnimationTick();
     HWND page = GetParent(canvas);
     RECT bounds{};
     GetWindowRect(canvas, &bounds);
@@ -2882,22 +3740,22 @@ static bool PaintKeyboardCanvas(HWND canvas, ID2D1RenderTarget* rt, void*)
         RECT tr = mr;
         tr.top += S(page, 6);
         tr.bottom = tr.top + S(page, 18);
-        KeyboardRender_DrawTextD2D(rt, L"Mouse Bindings", tr, UiTheme::Color_TextMuted(), (float)S(page, 12));
+        KeyboardRender_DrawTextD2D(rt, UiText(L"Mouse Bindings"), tr, UiTheme::Color_TextMuted(), (float)S(page, 12));
     }
 
     {
         halljoy::perf::Scope keysScope("canvas.keys");
         RefreshCanvasKeys(page);
         bool valuesChanged = false;
-        for (const auto& key : g_canvasKeys) valuesChanged |= DrawCanvasButton(rt, key);
-        if (valuesChanged) g_canvasLastValueChange = GetTickCount64();
+        for (const auto& key : g_canvasKeys) valuesChanged |= DrawCanvasButton(rt, key, now);
+        if (valuesChanged) g_canvasLastValueChange = now;
     }
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     // Keep drawing at display rate while values move (and shortly after, so a
     // pause between two mouse moves does not drop back to timer pacing).
     const bool liveValues = g_canvasLastValueChange != 0 &&
-        GetTickCount64() - g_canvasLastValueChange < kCanvasLiveHoldMs;
-    return KeyboardRender_AnyAnimationActive() || liveValues;
+        now - g_canvasLastValueChange < kCanvasLiveHoldMs;
+    return KeyboardRender_AnyAnimationActive(now) || liveValues;
 }
 
 static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -2928,6 +3786,30 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
     }
 
+    if (msg == UiLanguageChangedMessage()) {
+        const wchar_t* captions[] = {L"Remap", L"Configuration", L"Gamepad Tester", L"Global settings",
+            L"Input Overlay", kProfilesPageEnabled ? L"Profiles" : L"Mouse settings", L"Mouse settings"};
+        UiApplyTabLocaleFont(g_hSubTab, g_nativeSubTabFont, WinUtil_GetDpiForWindowCompat(g_hSubTab));
+        for (int i = 0; g_hSubTab && i < TabCtrl_GetItemCount(g_hSubTab) &&
+             i < 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled); ++i) {
+            TCITEMW item{}; item.mask = TCIF_TEXT;
+            item.pszText = const_cast<wchar_t*>(UiText(captions[i]));
+            TabCtrl_SetItem(g_hSubTab, i, &item);
+        }
+#ifndef HALLJOY_DISABLE_MIDI
+        if (g_hSubTab && g_hPageMidi) {
+            TCITEMW item{};
+            item.mask = TCIF_TEXT;
+            item.pszText = const_cast<LPWSTR>(UiText(L"MIDI settings"));
+            TabCtrl_SetItem(g_hSubTab, 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled), &item);
+        }
+#endif
+        halljoy::tab_transition::InvalidateCache();
+        if (g_hSupportBanner) InvalidateRect(g_hSupportBanner, nullptr, FALSE);
+        ResizeSubUi(hWnd);
+        RequestKeyboardCanvasFrame();
+        return 0;
+    }
     switch (msg)
     {
     case WM_ERASEBKGND: return 1;
@@ -2939,9 +3821,10 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         RECT rc{};
         GetClientRect(hWnd, &rc);
         FillRect(hdc, &rc, UiTheme::Brush_PanelBg());
-        // The canvas covers this area; a page repaint (theme, panel change)
-        // must also refresh it.
-        RequestKeyboardCanvasFrame();
+        // The Rust-paced canvas owns its paint and content invalidation.
+        // Repainting the parent background does not change canvas pixels.
+        if (!halljoy::keyboard_canvas::UsesRustPacing(g_keyboardCanvas))
+            RequestKeyboardCanvasFrame();
         if (!g_keyboardCanvas && g_mouseSlotsVisible && !g_mouseButtons.empty())
         {
             RECT mr{};
@@ -2959,7 +3842,7 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             tr.bottom = tr.top + S(hWnd, 18);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, UiTheme::Color_TextMuted());
-            DrawTextW(hdc, L"Mouse Bindings", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, UiText(L"Mouse Bindings"), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         EndPaint(hWnd, &ps);
         return 0;
@@ -2974,7 +3857,8 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         halljoy::perf::Mark("ui.page.canvas.begin");
         // Perf A/B only: --halljoy-perf-no-canvas keeps the owner-draw path.
         const bool perfNoCanvas = halljoy::perf::Enabled() && wcsstr(GetCommandLineW(), L"--halljoy-perf-no-canvas");
-        g_keyboardCanvas = perfNoCanvas ? nullptr : halljoy::keyboard_canvas::Create(hWnd, PaintKeyboardCanvas, nullptr);
+        g_keyboardCanvas = perfNoCanvas ? nullptr : halljoy::keyboard_canvas::Create(
+            hWnd, PaintKeyboardCanvas, nullptr, KeyboardUI_OnGamepadTesterFrame, g_rustWindowLayoutEnabled);
         halljoy::perf::Mark("ui.page.keys.begin");
         g_canvasOrderDirty = true;
         DebugLog_Write(L"[ui.keyboard] canvas=%ls", g_keyboardCanvas ? L"direct2d" : L"owner-draw fallback");
@@ -2997,34 +3881,36 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
 
         halljoy::perf::Mark("ui.page.subtabs.begin");
         g_hSubTab = CreateWindowW(WC_TABCONTROLW, L"",
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | TabDark::LayoutStyle,
             0, 0, 100, 100,
             hWnd, (HMENU)9001, hInst, nullptr);
 
         UiTheme::ApplyToControl(g_hSubTab);
-        TabDark::Apply(g_hSubTab);
+        TabDark::Apply(g_hSubTab, kProfilesPageEnabled);
+        g_nativeSubTabFont = reinterpret_cast<HFONT>(SendMessageW(g_hSubTab, WM_GETFONT, 0, 0));
+        UiApplyTabLocaleFont(g_hSubTab, g_nativeSubTabFont, WinUtil_GetDpiForWindowCompat(g_hSubTab));
 
         TCITEMW tie{};
         tie.mask = TCIF_TEXT;
 
-        tie.pszText = (LPWSTR)L"Remap";
+        tie.pszText = const_cast<LPWSTR>(UiText(L"Remap"));
         TabCtrl_InsertItem(g_hSubTab, 0, &tie);
 
-        tie.pszText = (LPWSTR)L"Configuration";
+        tie.pszText = const_cast<LPWSTR>(UiText(L"Configuration"));
         TabCtrl_InsertItem(g_hSubTab, 1, &tie);
 
-        tie.pszText = (LPWSTR)L"Gamepad Tester";
+        tie.pszText = const_cast<LPWSTR>(UiText(L"Gamepad Tester"));
         TabCtrl_InsertItem(g_hSubTab, 2, &tie);
 
-        tie.pszText = (LPWSTR)L"Global settings";
+        tie.pszText = const_cast<LPWSTR>(UiText(L"Global settings"));
         TabCtrl_InsertItem(g_hSubTab, 3, &tie);
 
-        tie.pszText = (LPWSTR)L"Input Overlay";
+        tie.pszText = const_cast<LPWSTR>(UiText(L"Input Overlay"));
         TabCtrl_InsertItem(g_hSubTab, 4, &tie);
 
         if (kProfilesPageEnabled)
         {
-            tie.pszText = (LPWSTR)L"Profiles";
+            tie.pszText = const_cast<LPWSTR>(UiText(L"Profiles"));
             TabCtrl_InsertItem(g_hSubTab, 5, &tie);
             ProfilesPage_Create(g_hSubTab, hInst);
             g_hProfileSelector = ProfileSelector_Create(hWnd, hInst);
@@ -3040,7 +3926,7 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
 
         if (kMouseSettingsPageEnabled)
         {
-            tie.pszText = (LPWSTR)L"Mouse settings";
+            tie.pszText = const_cast<LPWSTR>(UiText(L"Mouse settings"));
             TabCtrl_InsertItem(g_hSubTab, kProfilesPageEnabled ? 6 : 5, &tie);
         }
 
@@ -3140,6 +4026,7 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             host.tab = g_hSubTab;
             host.count = TabCtrl_GetItemCount(g_hSubTab);
             host.page = SubPageWindow;
+            host.prepare = PrepareSubPageLayout;
             host.commit = ApplySubPageVisibility;
             halljoy::tab_transition::Initialize(host);
             // The highlight shows the page that is actually displayed (or the
@@ -3151,12 +4038,29 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                 return camera >= 0.f ? camera : (float)g_shownSubTab;
             };
         }
+#ifndef HALLJOY_DISABLE_MIDI
+        SyncMidiSettingsTab(hWnd);
+#endif
         halljoy::perf::Mark("ui.page.layout.end");
 
         for (uint16_t hid2 : g_hids)
             InvalidateRect(g_btnByHid[hid2], nullptr, FALSE);
         return 0;
     }
+
+    case WM_ENTERSIZEMOVE:
+        g_previewSizing = KeyboardPageMain_HasSharedPreview();
+        return 0;
+
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+        RequestKeyboardCanvasFrame();
+        break;
+
+    case WM_EXITSIZEMOVE:
+        if (std::exchange(g_previewSizing, false) && g_previewKeyWindowsHidden)
+            LayoutKeyboardButtons(hWnd);
+        return 0;
 
     case WM_SIZE:
     {
@@ -3186,6 +4090,30 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
 
     case WM_APP + 362:
         SyncPausePreview(hWnd, true);
+        return 0;
+
+#ifndef HALLJOY_DISABLE_MIDI
+    case WM_APP_MIDI_SETTINGS_CHANGED:
+        SyncMidiSettingsTab(hWnd);
+        return 0;
+
+    case WM_APP_OPEN_MIDI_SETTINGS:
+        SyncMidiSettingsTab(hWnd);
+        if (g_hPageMidi) {
+            const int index = 5 + int(kProfilesPageEnabled) + int(kMouseSettingsPageEnabled);
+            TabCtrl_SetCurSel(g_hSubTab, index); ShowSubPage(index, true);
+        }
+        return 0;
+
+#endif
+    case WM_APP_REVEAL_BLOCK_KEYS:
+        if (g_hSubTab && g_hPageConfig) {
+            // Prepare the destination before it calculates the scroll target.
+            PrepareSubPageLayout(g_hPageConfig);
+            SendMessageW(g_hPageConfig, WM_APP_REVEAL_BLOCK_KEYS, 0, 0);
+            TabCtrl_SetCurSel(g_hSubTab, 1);
+            ShowSubPage(1, true);
+        }
         return 0;
 
     case WM_APP_ANALOG_SOURCE_STATUS_CHANGED:
@@ -3256,7 +4184,15 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             bool appendDrop = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
             BindAction dstAct{};
-            bool dstHasAction = (dst != 0) && BindingActions_TryGetByHidForPad(srcPadIndex, dst, dstAct);
+            bool dstHasAction = false;
+#ifndef HALLJOY_DISABLE_MIDI
+            if (BindingAction_IsMidi(srcAct)) {
+                const unsigned encoded = halljoy::midi::Binding(dst);
+                dstHasAction = encoded != 0;
+                if (encoded) dstAct = BindingAction_Midi(encoded - 1);
+            } else
+#endif
+                dstHasAction = (dst != 0) && BindingActions_TryGetByHidForPad(srcPadIndex, dst, dstAct);
 
             // Drop to empty:
             if (dst == 0)
@@ -3352,6 +4288,16 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                         KeyboardUI_SaveBindingsAfterUserChange(hWnd);
                     }
                 }
+                else if (srcAct == BindAction::Trigger_LT || srcAct == BindAction::Trigger_RT)
+                {
+                    if (!copy)
+                    {
+                        BindingActions_RemoveFromPad(srcPadIndex, srcAct, src);
+                        Bindings_ClearHidForPad(srcPadIndex, dst);
+                    }
+                    BindingActions_AppendForPad(srcPadIndex, srcAct, dst);
+                    KeyboardUI_SaveBindingsAfterUserChange(hWnd);
+                }
                 else
                 {
                     if (!copy)
@@ -3392,12 +4338,10 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
     case WM_LBUTTONDOWN:
     {
         // Selection clear works only in Configuration tab
-        if (g_activeSubTab == 1 && !g_kdrag.dragging && !g_kdrag.shrinking)
+        if (g_activeSubTab == 1 && g_selectedHid && !g_kdrag.dragging && !g_kdrag.shrinking)
         {
             POINT pt{ (short)LOWORD(lParam), (short)HIWORD(lParam) };
-            HWND child = ChildWindowFromPointEx(hWnd, pt, CWP_SKIPINVISIBLE);
-            if (!child || child == hWnd)
-                SetSelectedHid(0);
+            if (IsKeyboardBackgroundClick(hWnd,pt)) SetSelectedHid(0);
         }
         return 0;
     }
@@ -3497,11 +4441,17 @@ static LRESULT CALLBACK PageMainProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
     }
 
     case WM_DESTROY:
+        g_previewSizing = false;
+        g_haveSubPageBounds = false;
         TabDark::IndicatorSource = nullptr;
+        g_nativeSubTabFont = nullptr;
         halljoy::tab_transition::Shutdown();
         halljoy::profiles::service::onChanged = nullptr;
         halljoy::profiles::service::Stop();
         g_hProfileSelector = nullptr;
+#ifndef HALLJOY_DISABLE_MIDI
+        g_hPageMidi = nullptr;
+#endif
         g_keyboardCanvas = nullptr; // destroyed with the page as its child
         g_hSupportBanner = nullptr;
         g_hPausePreview = nullptr; // The child destroys its timer/fonts with the parent.
@@ -3560,3 +4510,39 @@ extern "C" HWND KeyboardPageMain_CreatePage(HWND hParent, HINSTANCE hInst)
 }
 
 
+
+#if defined(HALLJOY_ANALOG_SIMULATOR)
+bool KeyboardUI_TestPreviewDeselection() {
+    const auto selected=g_selectedHid;extern uint16_t g_kspSelectedHid;
+    const auto panelSelected=g_kspSelectedHid;const int tab=g_activeSubTab;
+    const auto canvas=g_keyboardCanvas;const auto keys=g_keyButtons,mouse=g_mouseButtons;
+    const auto button=g_btnByHid[4];const bool dragging=g_kdrag.dragging,shrinking=g_kdrag.shrinking;
+    const auto instance=GetModuleHandleW(nullptr);
+    HWND host=CreateWindowW(L"STATIC",L"",WS_POPUP,0,0,500,300,nullptr,nullptr,instance,nullptr);
+    HWND key=CreateWindowW(L"BUTTON",L"A",WS_CHILD|WS_VISIBLE,20,20,66,86,host,nullptr,instance,nullptr);
+    HWND foreground=CreateWindowW(L"STATIC",L"Other control",WS_CHILD|WS_VISIBLE,0,190,150,30,host,nullptr,instance,nullptr);
+    HWND surface=CreateWindowW(L"STATIC",L"Preview",WS_CHILD|WS_VISIBLE,0,0,400,180,host,nullptr,instance,nullptr);
+    if(!host || !key || !foreground || !surface){if(host)DestroyWindow(host);return false;}
+    KeyDef shape{};shape.w=66;shape.h=86;shape.notchW=12;shape.notchY=40;KeyShape_Set(key,shape,66,86);
+    SetWindowLongPtrW(key,GWLP_USERDATA,4);
+    const auto original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(host,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(PageMainProc)));
+    g_keyboardCanvas=surface;g_keyButtons={key};g_mouseButtons.clear();g_btnByHid[4]=key;
+    g_activeSubTab=1;g_kdrag.dragging=g_kdrag.shrinking=false;
+    bool ok=true;
+    auto click=[&](int x,int y){SendMessageW(host,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));};
+    SetSelectedHid(4);click(5,5);ok &= g_selectedHid==0 && g_kspSelectedHid==0;
+    SendMessageW(host,WM_COMMAND,MAKEWPARAM(0,BN_CLICKED),reinterpret_cast<LPARAM>(key));
+    ok &= g_selectedHid==4 && g_kspSelectedHid==4;
+    click(50,40);ok &= g_selectedHid==4; // Canvas overlays a real key.
+    click(25,90);ok &= g_selectedHid==0; // Empty ISO-style notch.
+    SetSelectedHid(4);click(10,200);ok &= g_selectedHid==4;
+    g_activeSubTab=0;click(5,5);ok &= g_selectedHid==4;g_activeSubTab=1;
+    g_kdrag.dragging=true;click(5,5);ok &= g_selectedHid==4;g_kdrag.dragging=false;
+    ShowWindow(surface,SW_HIDE);g_keyboardCanvas=nullptr;click(5,5);ok &= g_selectedHid==0;
+    g_keyboardCanvas=canvas;g_keyButtons=keys;g_mouseButtons=mouse;g_btnByHid[4]=button;
+    g_activeSubTab=tab;g_kdrag.dragging=dragging;g_kdrag.shrinking=shrinking;
+    SetSelectedHid(selected);KeySettingsPanel_SetSelectedHid(panelSelected);
+    SetWindowLongPtrW(host,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(original));DestroyWindow(host);
+    return ok;
+}
+#endif

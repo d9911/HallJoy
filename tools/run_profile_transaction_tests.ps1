@@ -2,14 +2,16 @@
 param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+# Windows PowerShell jobs can inherit a PowerShell 7 module search path.
+. (Join-Path $PSScriptRoot 'build_environment.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root 'src\HallJoyProject\HallJoy\HallJoy.vcxproj'
 $exe = Join-Path $root 'build\bin\AnalogSimulator\Release\x64\HallJoyV14Simulator.exe'
 if (-not $SkipBuild) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe' | Select-Object -First 1
+    $msbuild = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\**\Bin\amd64\MSBuild.exe' | Select-Object -First 1
     if (-not $msbuild) { throw 'MSBuild x64 was not found.' }
-    & $msbuild $project /t:Build /p:Configuration=Release /p:Platform=x64 /p:HallJoyAnalogSimulator=true /m /v:minimal /nologo
+    & python (Join-Path $root 'tools/build_cpu_budget.py') --run $msbuild $project /t:Build /p:Configuration=Release /p:Platform=x64 /p:HallJoyAnalogSimulator=true /m /v:minimal /nologo
     if ($LASTEXITCODE -ne 0) { throw 'Profile test simulator build failed.' }
 }
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('HJProfileTest-' + [guid]::NewGuid().ToString('N'))
@@ -31,6 +33,10 @@ Write-Output "Evidence: $testRoot"
 if ($process.ExitCode -ne 0 -or -not $evidence.Contains('PROFILE_TRANSACTION_WINDOWS_TEST=PASS')) {
     throw 'Production-linked profile tests failed.'
 }
+# Require the independent historical coverage ledger, including actual UI
+# creation/cancel receipts, before accepting the broad transaction PASS.
+& python (Join-Path $root 'tools/check_regression_contracts.py') --profile-evidence $result
+if ($LASTEXITCODE -ne 0) { throw 'Required executed regression evidence is missing.' }
 
 
 & python (Join-Path $root 'tools/audit_layout_catalog.py') (Join-Path $testRoot 'layout-catalog.tsv') > (Join-Path $testRoot 'layout-catalog-audit.json')

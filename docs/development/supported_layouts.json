@@ -18,6 +18,28 @@
    "shownAs": "AK820 MAX HE"
   },
   {
+   "brand": "Akko",
+   "model": "5075 V5 HE-B",
+   "presets": [
+    "Akko 5075 V5 HE ANSI"
+   ],
+   "shownAs": "5075 V5 HE"
+  },
+  {
+   "brand": "Akko",
+   "model": "MOD68 HE",
+   "presets": [
+    "Akko MOD68 HE ANSI"
+   ]
+  },
+  {
+   "brand": "Akko",
+   "model": "TAC75 HE",
+   "presets": [
+    "Akko TAC75 HE ANSI"
+   ]
+  },
+  {
    "brand": "ATK",
    "model": "Hex80",
    "presets": [
@@ -96,13 +118,6 @@
    ]
   },
   {
-   "brand": "AULA",
-   "model": "WIN 68 HE",
-   "presets": [
-    "Aula WIN 68 HE Standard ANSI"
-   ]
-  },
-  {
    "brand": "Corsair",
    "model": "K70 PRO TKL",
    "presets": [
@@ -149,6 +164,13 @@
    ]
   },
   {
+   "brand": "E-YOOSO",
+   "model": "HZ-94",
+   "presets": [
+    "E-YOOSO HZ-94 ANSI"
+   ]
+  },
+  {
    "brand": "EPOMAKER",
    "model": "HE108",
    "presets": [
@@ -177,6 +199,20 @@
    ]
   },
   {
+   "brand": "FREEWOLF",
+   "model": "F68",
+   "presets": [
+    "FREEWOLF F68 ANSI"
+   ]
+  },
+  {
+   "brand": "GamaKay",
+   "model": "TK75 HE V2",
+   "presets": [
+    "GamaKay TK75 HE + TK75 HE V2 ANSI"
+   ]
+  },
+  {
    "brand": "GravaStar",
    "model": "Mercury V75",
    "presets": [
@@ -188,6 +224,14 @@
    "model": "Aurora 75",
    "presets": [
     "IPI QBZ75 + Aurora 75 ANSI"
+   ]
+  },
+  {
+   "brand": "IPI / QBZ",
+   "model": "Flash 75 PRO / Gemini Seven-Star",
+   "shownAs": "Flash 75 PRO",
+   "presets": [
+    "IPI Flash 75 PRO ANSI"
    ]
   },
   {
@@ -353,6 +397,13 @@
    ]
   },
   {
+   "brand": "LANGTU",
+   "model": "BOOM68-USB",
+   "presets": [
+    "LANGTU BOOM68-USB ANSI"
+   ]
+  },
+  {
    "brand": "Lemokey",
    "model": "P1 HE",
    "presets": [
@@ -405,11 +456,26 @@
   },
   {
    "brand": "MCHOSE",
+   "model": "Ace 68 Air (II revision)",
+   "presets": [
+    "MCHOSE Ace 68 ANSI"
+   ],
+   "shownAs": "Ace 68"
+  },
+  {
+   "brand": "MCHOSE",
    "model": "Ace 68 Air (III revision)",
    "presets": [
     "MCHOSE Ace 68 ANSI"
    ],
    "shownAs": "Ace 68"
+  },
+  {
+   "brand": "MCHOSE",
+   "model": "Ace 68 GT",
+   "presets": [
+    "MCHOSE Ace 68 GT ANSI"
+   ]
   },
   {
    "brand": "MCHOSE",
@@ -429,16 +495,31 @@
   },
   {
    "brand": "MonsGeek",
-   "model": "FUN60 Ultra TMR",
+   "model": "FUN60 Pro",
    "presets": [
-    "MonsGeek FUN60 Ultra TMR ANSI"
+    "MonsGeek FUN60 Pro ANSI"
    ]
   },
   {
-   "brand": "GamaKay",
-   "model": "TK75 HE V2",
+   "brand": "MonsGeek",
+   "model": "FUN60 Ultra TMR",
    "presets": [
-    "GamaKay TK75 HE + TK75 HE V2 ANSI"
+    "MonsGeek FUN60 Ultra TMR ANSI"
+   ],
+   "shownAs": "Ultra TMR"
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "FUN68 HE",
+   "presets": [
+    "MonsGeek FUN68 HE ANSI"
+   ]
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "FUN87 HE",
+   "presets": [
+    "MonsGeek FUN87 HE ANSI"
    ]
   },
   {
@@ -454,6 +535,13 @@
    "model": "M2 V5 HE",
    "presets": [
     "MonsGeek M2 V5 HE ANSI"
+   ]
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "MG75S HE",
+   "presets": [
+    "MonsGeek MG75S HE ANSI"
    ]
   },
   {
@@ -475,6 +563,13 @@
    "model": "Field75 HE",
    "presets": [
     "NuPhy Field75 HE ANSI"
+   ]
+  },
+  {
+   "brand": "Rampage",
+   "model": "ZENITH PRO",
+   "presets": [
+    "Rampage ZENITH PRO ANSI"
    ]
   },
   {
@@ -567,6 +662,13 @@
    "model": "Apex Pro",
    "presets": [
     "SteelSeries Apex Pro ANSI"
+   ]
+  },
+  {
+   "brand": "URX",
+   "model": "Core 75HE",
+   "presets": [
+    "URX Core 75HE ANSI"
    ]
   },
   {

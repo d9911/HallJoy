@@ -39,8 +39,10 @@ the owner's decisions. It supersedes the behaviour section of
   - The most specific rule wins: path beats name, and title beats no title.
 - **Mode**:
   - Automatic: the focused window chooses the profile.
-  - Manual: the user picked a profile. It lasts until "Return to automatic"
-    or until HallJoy restarts.
+  - Auto editing: the user picked a profile without disabling automatic switching.
+    The choice stays available for editing until an assigned game gains focus.
+    "Return to automatic" can release the editing hold immediately. The hold is
+    transient and is not restored on restart; Auto off remains an explicit choice.
 
 ## Switching rules (automatic mode)
 
@@ -62,14 +64,51 @@ the owner's decisions. It supersedes the behaviour section of
   existing commit gate. The runtime publishes a neutral snapshot first, and no
   backend is restarted.
 
+### Rust profile selection
+
+The working Rust build uses [game_profiles.rs](../../src/HallJoyRust/src/game_profiles.rs)
+to rank path, executable and title rules and to choose what happens on focus
+change, game exit and resumption after a manual selection. An equal score
+keeps the first rule. The host supplies the same wide-character case folding
+used by the catalog, so existing path, title and profile strings keep their
+meaning. Windows observes the foreground window, watches process exit and
+applies selections through the existing profile transaction.
+
+Use `python tools/run_rust_mapping_check.py --profiles-only` to run the same
+rules fixture through C++ and Rust. The normal Rust build runs the profile
+smoke scenario through `--halljoy-rust-mapping-self-test` on the resulting EXE.
+
+Verified on Windows x64 on 2026-12-03. Both fixtures passed, including
+title changes in the same process, file and path priority, ties, Unicode title
+matching and manual holds. All 56 Rust tests and 38 working-image checks
+passed. Working EXE 1.6.19.1, 13,447,168 bytes, SHA-256
+`caa108242cfabee00719a9ab5bbe44cf4d0781201faae5c673ba6cacba919251`. The focus scenarios use synthetic events.
+
+### Rust profile transactions
+
+The working Rust build uses [profile_storage.rs](../../src/HallJoyRust/src/profile_storage.rs)
+for the switching transaction, atomic save sequence and startup recovery order.
+A switch validates the target before saving the previous profile. If applying the
+new profile fails after the selection has been saved, the transaction restores
+the previous selection. Recovery checks the current file, the pre-bundle backup
+and the ordinary backup. It prefers a complete settings/bindings pair and keeps
+independently valid data when no complete pair is available.
+
+The Windows adapter retains Win32 INI encoding and section handling, profile
+filenames, verified recovery copies and the runtime commit gate. The format and
+profile names are preserved. Legacy hexadecimal and decimal INI values are
+validated with the same limits. The working EXE self-test writes a legacy-style
+value to an isolated temporary file, rejects an out-of-range replacement and
+reads the previous value back from disk.
+
 ## Shortcuts
 
 They use the existing shortcut engine (digital or analog presses, chords):
 
-- **Next profile:** cycles through all profiles and enters Manual mode.
+- **Next profile:** cycles profiles with a temporary editing hold; Auto stays armed.
 - **Return to automatic.**
-- **Per-profile shortcut:** at most 12 profiles can have one. It enters Manual
-  mode.
+- **Per-profile shortcut:** at most 12 profiles can have one. It selects the profile
+  with the same temporary editing hold, preserving the Auto setting.
 
 Conflicts with Block Bound Keys and Pause/Resume are rejected with the
 existing message.
@@ -330,3 +369,44 @@ back to Default nor reach it to fix its bindings.
   stays off until it uses one gamepad, only K4 keys and no mouse-to-stick.
 - Test: `game_profiles_test.h` checks that a notice does not block activation
   and is reported, and that the next activation clears it.
+
+## Automatic switching remains armed during editing — 2026-11-17
+
+Owner reports that manual selection made game-profile editing require repeatedly
+re-enabling Auto. The catalog flag was already preserved, but the old unbounded
+session.manual latch suppressed all future focus switching. This follow-up
+supersedes earlier descriptions of manual mode lasting until an explicit reset.
+
+A manual selector, activation or shortcut now holds the chosen profile for editing
+without turning Auto off. HallJoy windows and unassigned applications keep that
+manual choice. The next assigned game gaining focus releases the hold and applies
+its rule automatically, including returning to the same game after leaving it.
+Repeated events/FPS title changes in the same game context cannot immediately
+undo a shortcut; a different matched title rule can resume Auto normally.
+Inaccessible process metadata does not guess a context change. Explicit Auto off
+remains off. Failure to load a manual profile does not change the prior hold.
+
+HallJoy focus also preserves the current profile on catalog reevaluation and game
+exit, so closing the game cannot unload a profile being edited in HallJoy. Outside
+a manual editing hold, leaving HallJoy re-applies the configured
+KeepWhileRunning/FollowFocus policy. Full-width
+status shows Auto edit during the temporary hold; compact status remains Auto
+with the editing color. The old Return to automatic command remains compatible
+and can release the hold early. Catalog format and automatic setting are unchanged.
+
+Portable policy cases cover return to the same game, a different game, title noise,
+unknown processes, Auto off and game exit while editing. The production selector/
+service test covers manual selection with Auto still enabled, own/unassigned focus
+holding the choice, and an assigned game releasing it without an Auto toggle.
+Validation: cached native suite PASS, including the updated portable profile
+policy. Ordinary build PASS: all 14 exact-image tester families, embedded resources,
+28 binding-curve UI cases, 12 deterministic crossfade/handle cases, production
+profile-selector/service tests, layouts and 18 startup-recovery cases plus repeat.
+The first and interrupted frames compare byte-for-byte, including fading handles;
+completion equals the exact target image. No sleeps or manual visual run.
+EXE 1.6.19.0: build/bin/Release/x64/HallJoy.exe, 12,072,960 bytes, SHA256
+4a231344e8a3259d5a55818c982914a564a8cf71c31247ae479403f17d75379b.
+UI evidence: HJProfileTest-885f055770914bdc8cd283fa1bad0d80 under Windows Temp.
+The previous HallJoy window was restored. Shared 90%/BelowNormal compiler budget
+was enforced. No firmware change, support-status edit or GitHub publication.
+Evidence: .local/research/curve-selection-profile-auto-20261117/.

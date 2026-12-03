@@ -1,10 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
-#include <tlhelp32.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,10 +17,12 @@
 #include "debug_log.h"
 #include "hid_io_operation.h"
 #include "physical_analog_state.h"
+#include "razer_synapse.h"
 #include "generated/layout_pipeline/identities.h"
 
 namespace {
 namespace tp=halljoy::tartarus;
+using halljoy::razer::SynapseRunning;
 constexpr auto kToken=halljoy::layout_identity::Token("razer-tartarus","0244");
 constexpr std::uint64_t kHold=~std::uint64_t{0};
 std::atomic<bool> g_stop{false},g_running{false},g_present{false},g_connected{false};
@@ -37,17 +39,6 @@ struct Handle {
  explicit operator bool() const{return v!=INVALID_HANDLE_VALUE;}
 };
 struct Candidate {std::wstring path; HIDP_CAPS caps{};};
-bool SynapseRunning() {
- Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
- if(!snapshot)return false;
- PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);
- if(!Process32FirstW(snapshot.v,&entry))return false;
- do {
-  if(!_wcsicmp(entry.szExeFile,L"RazerAppEngine.exe") ||
-     !_wcsicmp(entry.szExeFile,L"Razer Synapse 3.exe"))return true;
- }while(Process32NextW(snapshot.v,&entry));
- return false;
-}
 std::vector<Candidate> Enumerate() {
  std::vector<Candidate> out;
  GUID guid{};HidD_GetHidGuid(&guid);
@@ -199,14 +190,14 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
  out->successfulUpdates=g_ok.load();out->failedUpdates=g_bad.load();
  out->lastUpdateAgeMs=last && now>=last?static_cast<std::uint32_t>(std::min<std::uint64_t>(0xffffffff,now-last)):0;
  wcscpy_s(out->deviceName,L"Razer Tartarus Pro");
- wcscpy_s(out->status,Connected()?L"Tartarus Pro: 20 physical analog keys; hardware test pending":
-                              L"Tartarus Pro: requires Razer Synapse and an analog report");
+ wcscpy_s(out->status,Connected()?UiText(L"Tartarus Pro: 20 physical analog keys; hardware test pending"):
+                              UiText(L"Tartarus Pro: requires Razer Synapse and an analog report"));
 }
 }
 const NativeAnalogBackendDescriptor& Tartarus_GetNativeBackendDescriptor() {
  static const NativeAnalogBackendDescriptor d{kNativeAnalogBackendAbiVersion,sizeof(NativeAnalogBackendDescriptor),
  "razer-tartarus",L"Razer Tartarus Pro (experimental)",NativeAnalogProtocol::TartarusPro,
  NativeAnalogStartPhase::BeforeUap,NativeAnalogBackendFlag_StreamTransport|NativeAnalogBackendFlag_ReadOnlyProbe,
- &Prepare,&Start,&Stop,&Notify,&Present,&Connected,&Owns,&Get,&Telemetry};
+ &Prepare,&Start,&Stop,&Notify,&Present,&Connected,&Owns,&Get,&Telemetry, nullptr, +[](halljoy::observation::Sink sink) { g_values.Observations(sink); }};
  return d;
 }

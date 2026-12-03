@@ -1,5 +1,37 @@
 # Support diagnostics contract (schema 2)
 
+## MIDI velocity investigation, 2026-11-15
+
+The owner requested capture of occasional soft notes during rapid MIDI playing.
+The scoped `evidence.midi.*` records include only MIDI-bound keys and their
+travel/timing, calculated velocity, active sensitivity settings and MIDI output
+results. A 256-record try-lock ring reports overwrite and contention loss.
+The existing log worker formats records and Open log includes the latest data.
+Revision 2 requests snapshots from captured MIDI note events and saves the final
+MIDI batch at normal exit. This scoped persistence implements the owner's explicit
+MIDI logging request and does not enable continuous logging for other input.
+Enabled MIDI owns the capture. Disabled startup creates no trace allocation or
+polling. Export retains already captured data after MIDI stops. The ordinary
+privacy limits continue for all other inputs.
+[Capture fields and software checks](../current/MIDI_VELOCITY_DIAGNOSTICS_2026-11-15.md).
+
+## Tester admission evidence — owner decision 2026-11-08
+
+[TESTER_BUILD_CONTRACT](TESTER_BUILD_CONTRACT.md) is mandatory. A known device
+must not stop before analog because unproven metadata expectations differ.
+Witmod revision2 records map_policy action=continue with physical channel count,
+ignored nonphysical assignments and unknown assignment count. Raw assignment
+values, key codes and paths are not logged. Hard refusals name stage/reason:
+identity mismatch, transport failure, unsupported scale or routing collision.
+Missing, conflicting or malformed assignment metadata records map_unavailable
+with action=continue and assigned_aliases=unavailable; only the proven physical
+matrix is used. Malformed metadata envelopes get bounded structural fields,
+without payload dumps. proof_ready and subscribe distinguish successful
+admission from stream start. First valid zero depth is accepted as live protocol
+proof; quiet streams are not failed merely for being zero. Ordinary bounded
+travel/refusal/cleanup evidence remains available with continuous logging off.
+
+
 ## ATTACK SHARK discovery revision 2 — 2026-10-31
 
 Ordinary `evidence.shark.*` records reconstruct allowlisted numeric fields from
@@ -346,6 +378,42 @@ guidance, 5 start generation, 6 restore UI input) and
 only; no keys, input values or paths. See
 `docs/current/STARTUP_PAUSE_FIX_2026-10-05.md`.
 
+## Resume shortcut — 2026-11-29
+
+While pausing or paused, `engine.resume_key` records only the configured
+Resume or shared toggle's main-key outcome: 1 capture, 2 already digitally
+pressed, 3 unmatched, 4 matched, 5 modifier mismatch, 6 action unavailable
+in the current phase, 7 still held in the analog path. Detail is 1 for
+HallJoy foreground and 0 otherwise. Each outcome/foreground pair appears
+at most once per Pause cycle. `engine.resume_shortcut_armed` records whether
+a Resume binding was configured at Pause completion.
+
+`engine.resume_raw_key` and `engine.resume_window_key` record the configured
+key at Windows Raw Input and in the main message pump before the UI filter.
+Value is 1 for down or 2 for up. Detail is the foreground flag. Raw Input
+is observed during Pause only and is never forwarded to the shortcut
+engine. A lower-level hook can consume the keyboard message legitimately,
+so a successful hook match need not appear in the main message pump.
+`engine.resume_hook_release` indicates the hook observed the configured
+key's release. Raw Input registration and hook errors are also recorded.
+
+Each snapshot's `input.config` identifies the focused Resume fallback with
+`resume_probe=3`. The previous observation-only build reports `resume_probe=2`.
+The aggregate `resume_input_mask` has bits for hook keyboard activity (0),
+configured-key hook release (1), raw keyboard activity (2), a Raw Input
+read failure (3), configured-key raw down/up in foreground (4/5), raw
+down/up in background (6/7) and the configured-key window down/up (8/9).
+General activity is only a flag, never an event stream. The log contains
+no key identifiers, modifier values, window titles, or device handles.
+`engine.resume_request` identifies the source (1 shortcut, 2 deferred
+shortcut, 3 preview button, 4 toggle command, 5 retry, 6 focused window
+fallback). Its detail is the
+owner submission status. The ordinary logger also reports failed posting
+and shortcut rejection due to a stale generation (1) or active capture (2).
+`engine.resume_shortcut_ui_state` gives the engine phase when the UI
+receives Resume but cannot submit it immediately. These events never
+request automatic logging.
+
 ## JingTai/IROK admission failure — 2026-10-05
 
 `mg75.admission_failed value=<packed>` (Win32 detail) records why the
@@ -433,3 +501,64 @@ format (owner rule 2026-10-06). See `docs/current/LOGITECH_RAPID_2026-10-05.md`.
   `logitech.generic_model` replaces `logitech.model` for such a session.
 - The UI notice `GenericProtocol` is driven by telemetry `genericProtocol`.
 See `docs/current/GENERIC_PROTOCOL_SUPPORT_2026-10-07.md`.
+
+## Keydous NJ98-CP V4S receiver release trace — 2026-11-09
+
+RF diagnostic revision 6 adds trace.keydous_rf.* to the existing
+bound-key trace for the exact 3151:5038/3793 receiver session. Bound slots
+show received/applied stream zeros, table zero acceptance and supersession,
+late replies discarded by existing command cleanup, and physical/effective
+publication. Four page rows describe send and response timestamps,
+readiness, pending replies, failures and drains. These are scalar values
+for bound channels only. No raw packet, text, path or serial is logged.
+
+The existing log worker collects the records once per tick. Continuous
+append includes these rows immediately in its normal batch, and Open log
+retains them in its bounded 4000-row trace window. The callback never
+forces a file. A production-image fake-radio test exercises multikey
+input, genuine stream and table releases, hold, superseded zero, late
+drain, malformed response and cleanup. The Win32 log test verifies
+append, snapshot retention and disabled logging behavior.
+
+## ARDOR Viper matrix trial — 2026-11-13
+
+The exact GK8163HERGB worker reads raw 0x23 rows for all 82 physical positions;
+stock depth events are unsubscribed and never publish output. Current aggregate
+state is collected before each requested snapshot through the independent
+SupportLog_SetDeviceEvidenceProvider, with no HID I/O or required test duration.
+
+viper_current revision2 identifies raw output, frame/row coverage, changes,
+rejected envelopes, sample/zero-transition/peak/current counts. viper_range
+explicitly says calibrated=0 and model=factory150_observed_max. It records
+convertible channels, reference increases/returns, channels reaching full output,
+aggregate reference/observed extrema and invalid ADC samples. These per-field
+atomic reads are not a transactional snapshot. A reference return is a measured
+ADC relation, not proof of physical release; ordinary noise can create it.
+
+Factory 150 comes from the exact 1.13.06 initializer; observed maxima are provisional
+relative references, not read saved calibration or proof of a released startup.
+For keys already bound to a gamepad, the existing bound-input trace exception
+also includes trace.viper_matrix with raw ADC, scaled reference/lower value,
+published permille and calibrated=0. This lets Open log distinguish a sensor
+reading from range conversion and downstream pad filtering. Unbound keys have
+no per-key trace; no text, path, serial or raw HID packet is included. These
+cached per-field samples are explicitly non-transactional. No manual calibration
+is required. The log cannot establish absolute travel accuracy or rule out a
+different saved calibration from these aggregates alone. Tester behavior and
+physical observations remain required. Continuous logging stays optional.
+
+## Womier M68 HE Pro release comparison — 2026-11-24
+
+For USB board 3719, the native reader correlates the keyboard's Windows
+up event with the latest interrupt sample, accepted feature-table values
+and the published physical depth for gamepad-bound keys. It saves
+`evidence.womier.release` through the existing bounded evidence store.
+A pending row at 120 ms of observed disagreement and its terminal row
+include HID and physical slot, native permille, interrupt raw depth and
+age, counts of post-edge table zero/nonzero replies and the superseded
+count. An interrupt age of -1 denotes no interrupt for that slot. A
+table age is not inferred from the timestamp of the log row. The
+existing `trace.pad` carries the downstream mapped report. A Windows up
+event alone never changes the analog or gamepad output. Unbound keys, raw
+packets, text, device paths and serials are excluded. Logging remains
+opt-in with the usual Open log workflow.

@@ -25,6 +25,13 @@ static void ApplyAxisKey(int padIndex, Axis axis, bool minusSide, uint16_t hid, 
 static void BindingActions_ApplyForPadInternal(int padIndex, BindAction a, uint16_t hid, bool clearExistingForHid)
 {
     if (!hid) return;
+    if (BindingAction_IsMidi(a)) {
+#ifndef HALLJOY_DISABLE_MIDI
+        halljoy::midi::Bind(hid, BindingAction_MidiAddress(a) + 1);
+#endif
+        RealtimeLoop_NotifyInputChanged();
+        return;
+    }
 
     if (clearExistingForHid)
     {
@@ -47,9 +54,14 @@ static void BindingActions_ApplyForPadInternal(int padIndex, BindAction a, uint1
     case BindAction::Axis_RY_Minus: ApplyAxisKey(padIndex, Axis::RY, true, hid, clearExistingForHid); break;
     case BindAction::Axis_RY_Plus:  ApplyAxisKey(padIndex, Axis::RY, false, hid, clearExistingForHid); break;
 
-        // ---- Triggers (still single HID) ----
-    case BindAction::Trigger_LT: Bindings_SetTriggerForPad(padIndex, Trigger::LT, hid); break;
-    case BindAction::Trigger_RT: Bindings_SetTriggerForPad(padIndex, Trigger::RT, hid); break;
+        // ---- Triggers (drop replaces, Shift adds) ----
+    case BindAction::Trigger_LT:
+    case BindAction::Trigger_RT: {
+        const auto trigger = a == BindAction::Trigger_LT ? Trigger::LT : Trigger::RT;
+        if (clearExistingForHid) Bindings_SetTriggerForPad(padIndex, trigger, hid);
+        else Bindings_AddTriggerForPad(padIndex, trigger, hid);
+        break;
+    }
 
         // ---- Buttons (NOW: add HID into mask, no overwriting) ----
     case BindAction::Btn_A: Bindings_AddButtonHidForPad(padIndex, GameButton::A, hid); break;
@@ -123,6 +135,14 @@ static bool BindingActionToGameButton(BindAction a, GameButton& out)
 void BindingActions_RemoveFromPad(int padIndex, BindAction a, uint16_t hid)
 {
     if (!hid) return;
+    if (BindingAction_IsMidi(a)) {
+#ifndef HALLJOY_DISABLE_MIDI
+        if (halljoy::midi::Binding(hid) == BindingAction_MidiAddress(a) + 1)
+            halljoy::midi::Bind(hid, 0);
+#endif
+        RealtimeLoop_NotifyInputChanged();
+        return;
+    }
 
     switch (a)
     {
@@ -135,10 +155,10 @@ void BindingActions_RemoveFromPad(int padIndex, BindAction a, uint16_t hid)
     case BindAction::Axis_RY_Minus: Bindings_RemoveAxisMinusForPad(padIndex, Axis::RY, hid); break;
     case BindAction::Axis_RY_Plus:  Bindings_RemoveAxisPlusForPad(padIndex, Axis::RY, hid); break;
     case BindAction::Trigger_LT:
-        if (Bindings_GetTriggerForPad(padIndex, Trigger::LT) == hid) Bindings_SetTriggerForPad(padIndex, Trigger::LT, 0);
+        Bindings_RemoveTriggerKeyForPad(padIndex, Trigger::LT, hid);
         break;
     case BindAction::Trigger_RT:
-        if (Bindings_GetTriggerForPad(padIndex, Trigger::RT) == hid) Bindings_SetTriggerForPad(padIndex, Trigger::RT, 0);
+        Bindings_RemoveTriggerKeyForPad(padIndex, Trigger::RT, hid);
         break;
     default:
     {
@@ -188,8 +208,8 @@ int BindingActions_CollectByHidForPad(int padIndex, uint16_t hid, BindAction* ou
     if (ax(Axis::RY, BindAction::Axis_RY_Minus, BindAction::Axis_RY_Plus)) return count;
 
     // Triggers
-    if (hid == Bindings_GetTriggerForPad(padIndex, Trigger::LT) && add(BindAction::Trigger_LT)) return count;
-    if (hid == Bindings_GetTriggerForPad(padIndex, Trigger::RT) && add(BindAction::Trigger_RT)) return count;
+    if (Bindings_TriggerHasHidForPad(padIndex, Trigger::LT, hid) && add(BindAction::Trigger_LT)) return count;
+    if (Bindings_TriggerHasHidForPad(padIndex, Trigger::RT, hid) && add(BindAction::Trigger_RT)) return count;
 
     // Buttons (mask-based)
     auto bt = [&](GameButton b, BindAction a) -> bool

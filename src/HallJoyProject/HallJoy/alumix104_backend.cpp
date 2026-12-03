@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -475,7 +476,7 @@ unsigned BindingActionMask(std::uint16_t hid, int pad) {
             mask |= 1u << (axis + 4);
     }
     for (unsigned trigger = 0; trigger < 2; ++trigger)
-        if (Bindings_GetTriggerForPad(pad, static_cast<Trigger>(trigger)) == hid)
+        if (Bindings_TriggerHasHidForPad(pad, static_cast<Trigger>(trigger), hid))
             mask |= 1u << (trigger + 8);
     for (unsigned button = 0; button < 15; ++button)
         if (Bindings_ButtonHasHidForPad(pad, static_cast<GameButton>(button), hid))
@@ -1066,7 +1067,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
     const auto last = g_lastSample.load(), now = GetTickCount64();
     out->lastUpdateAgeMs = last && now >= last
         ? static_cast<std::uint32_t>((std::min)(std::uint64_t(0xffffffff), now - last)) : 0;
-    wcscpy_s(out->status, L"Alumix 104: read-only batch probe; gamepad source unconfirmed");
+    wcscpy_s(out->status, UiText(L"Alumix 104: read-only batch probe; gamepad source unconfirmed"));
     wcscpy_s(out->deviceName, L"Alumix 104 Yotei Magnetic");
 }
 }
@@ -1081,7 +1082,7 @@ const NativeAnalogBackendDescriptor& Alumix104_GetNativeBackendDescriptor() {
             NativeAnalogBackendFlag_ReversibleControlProbe |
             NativeAnalogBackendFlag_RequiresRawInput,
         nullptr, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get,
-        &Telemetry};
+        &Telemetry, nullptr, +[](halljoy::observation::Sink sink) { g_depth.Observations(sink); }};
     return descriptor;
 }
 

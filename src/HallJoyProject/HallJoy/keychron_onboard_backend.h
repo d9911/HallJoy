@@ -1,6 +1,8 @@
 #pragma once
 #include "native_analog_backend.h"
 const NativeAnalogBackendDescriptor& KeychronOnboard_GetNativeBackendDescriptor();
+// The executable-local route choice is fixed for the process lifetime.
+bool KeychronOnboard_UapRouteSelected() noexcept;
 // Latched for this engine generation after exact firmware proof. It remains
 // reserved through reconnect; a disappearing keyboard must not spawn ViGEm.
 bool KeychronOnboard_OwnsOutput() noexcept;
@@ -21,3 +23,5 @@ bool KeychronOnboard_WorkerHealthy() noexcept;
 // generation does not own it (it was absent or busy at startup). The
 // application then starts a fresh generation so the onboard route takes it.
 bool KeychronOnboard_NeedsTakeover() noexcept;
+
+const wchar_t* KeychronOnboard_ProfileNotice() noexcept;
