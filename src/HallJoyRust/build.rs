@@ -20,7 +20,7 @@ fn main() {
 #[cfg(feature = "portable-hid-catalog")]
 fn write_languages(target: &std::path::Path) {
     const SOURCE: &str = "catalog/languages";
-    // The pack list is explicit in language.rs. Watch regular files only (Linux staging).
+    println!("cargo:rerun-if-changed={SOURCE}");
     let target = target.join("languages");
     std::fs::create_dir_all(&target).unwrap();
     for entry in std::fs::read_dir(SOURCE).unwrap() {

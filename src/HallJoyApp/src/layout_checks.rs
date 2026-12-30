@@ -1,179 +1,86 @@
-//! Layout editor geometry only. Keep the report out of the undo history.
-//! Based on the shaped Enter check contributed by d9911 in PR #24.
+//! Pure comparisons of key geometry and key sets. They only report facts for
+//! the editor and the picker and never change a layout or a binding.
 use super::Key;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Shape {
-    rect: [i32; 4],
-    notch: [i32; 2],
+/// Neighbours may share this many layout pixels. The vendor drawing behind the
+/// built-in Aula HERO 99 HE preset has such rounded positions.
+const ROUNDING_PX: i32 = 3;
+
+/// Filled area as up to two rectangles `[left, top, right, bottom]`.
+/// A notched key has a full upper arm and a lower arm that starts at the notch.
+pub(crate) fn pieces(key: &Key) -> impl Iterator<Item = [i32; 4]> {
+    let [x, y, w, h] = key.rect;
+    let [cut, step] = key.notch;
+    let (right, bottom) = (x + w, y + h);
+    let notched = cut > 0;
+    let upper = [x, y, right, if notched { y + step } else { bottom }];
+    std::iter::once(upper).chain(notched.then_some([x + cut, y + step, right, bottom]))
 }
 
-impl Shape {
-    fn of(key: &Key) -> Self {
-        Self {
-            rect: key.rect,
-            notch: key.notch,
-        }
-    }
-
-    fn pieces(self) -> impl Iterator<Item = [i32; 4]> {
-        let [x, y, w, h] = self.rect;
-        let [cut, step] = self.notch;
-        let split = cut > 0 && step > 0;
-        let upper = [x, y, x + w, y + if split { step } else { h }];
-        std::iter::once(upper).chain(split.then_some([x + cut, y + step, x + w, y + h]))
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.pieces().any(|a| {
-            other
-                .pieces()
-                .any(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])
-        })
-    }
+fn overlap(a: &Key, b: &Key) -> bool {
+    pieces(a).any(|p| pieces(b).any(|q| {
+        (0..2).all(|axis| p[axis + 2].min(q[axis + 2]) - p[axis].max(q[axis]) > ROUNDING_PX)
+    }))
 }
 
-#[derive(Default)]
-pub(crate) struct Conflicts {
-    hero: bool,
-    geometry: Vec<Shape>,
-    order: Vec<usize>,
-    involved: Vec<bool>,
-    pub(crate) pairs: usize,
+/// Index pairs of keys whose filled areas cover each other. Touching is allowed.
+pub(crate) fn overlaps(keys: &[Key]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        pairs.extend(keys[i + 1..].iter().enumerate()
+            .filter(|(_, other)| overlap(key, other)).map(|(j, _)| (i, i + 1 + j)));
+    }
+    pairs
 }
 
-// One factory drawing has 30 existing 1–3 px overlaps. Exempt only its
-// original rectangles, never apply a global tolerance to custom layouts.
-pub(crate) const HERO_NAME: &str = "Aula HERO 99 HE ANSI";
-fn rounded_factory_pair(a: Shape, b: Shape) -> bool {
-    static HERO: std::sync::OnceLock<Vec<Shape>> = std::sync::OnceLock::new();
-    let shapes = HERO.get_or_init(|| {
-        super::builtins()
-            .find(|item| item.name == HERO_NAME)
-            .map(|item| {
-                item.keys
-                    .iter()
-                    .map(|k| Shape {
-                        rect: k.rect,
-                        notch: k.notch,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    a != b && shapes.contains(&a) && shapes.contains(&b)
-}
-
-impl Conflicts {
-    pub(crate) fn update(&mut self, keys: &[Key], hero: bool) -> bool {
-        if self.hero == hero && self.geometry.iter().copied().eq(keys.iter().map(Shape::of)) {
-            return false;
-        }
-        self.hero = hero;
-        self.geometry.clear();
-        self.geometry.extend(keys.iter().map(Shape::of));
-        self.involved.clear();
-        self.involved.resize(keys.len(), false);
-        self.pairs = 0;
-        self.order.clear();
-        self.order.extend(0..keys.len());
-        self.order
-            .sort_unstable_by_key(|&i| self.geometry[i].rect[0]);
-        for (pos, &i) in self.order.iter().enumerate() {
-            let a = self.geometry[i];
-            for &j in &self.order[pos + 1..] {
-                let b = self.geometry[j];
-                if b.rect[0] >= a.rect[0] + a.rect[2] {
-                    break;
-                }
-                if a.overlaps(b) && !(hero && rounded_factory_pair(a, b)) {
-                    self.involved[i] = true;
-                    self.involved[j] = true;
-                    self.pairs += 1;
-                }
-            }
-        }
-        true
-    }
-
-    pub(crate) fn contains(&self, index: usize) -> bool {
-        self.involved.get(index).copied().unwrap_or(false)
-    }
-
-    pub(crate) fn next(&self, selected: Option<usize>) -> Option<usize> {
-        let start = selected
-            .map_or(0, |i| i.saturating_add(1))
-            .min(self.involved.len());
-        (start..self.involved.len())
-            .chain(0..start)
-            .find(|&i| self.contains(i))
-    }
+/// Keys of `keys` whose HID does not exist in `other`. Compares codes rather
+/// than labels, so a renamed key is not a difference.
+pub(crate) fn only_in<'a>(keys: &'a [Key], other: &'a [Key]) -> impl Iterator<Item = &'a Key> {
+    keys.iter().filter(|key| key.hid != 0 && !other.iter().any(|k| k.hid == key.hid))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn key(x: i32, y: i32) -> Key {
-        Key {
-            label: String::new(),
-            hid: 4,
-            row: 0,
-            packed_x: None,
-            rect: [x, y, 42, 40],
-            notch: [0; 2],
-        }
+
+    fn key(hid: u16, rect: [i32; 4], notch: [i32; 2]) -> Key {
+        Key { label: hid.to_string(), hid, row: 0, packed_x: None, rect, notch }
     }
 
     #[test]
-    fn iso_cutout_is_empty_and_one_pixel_in_a_custom_layout_counts() {
-        let mut keys = [
-            Key {
-                rect: [100, 0, 70, 86],
-                notch: [12, 40],
-                ..key(0, 0)
-            },
-            key(70, 46),
-            key(58, 0),
-        ];
-        let mut c = Conflicts::default();
-        assert!(c.update(&keys, false));
-        assert_eq!(c.pairs, 0);
-        keys[1].label = "renamed".into();
-        assert!(!c.update(&keys, false));
-        keys[0].notch[0] -= 1;
-        assert!(c.update(&keys, false));
-        assert_eq!(c.pairs, 1);
-        assert_eq!(
-            (c.next(None), c.next(Some(0)), c.next(Some(1))),
-            (Some(0), Some(1), Some(0))
-        );
-        keys[1].rect = [115, 10, 42, 65];
-        c.update(&keys, false);
-        assert_eq!(c.pairs, 1); // crosses both pieces of the same Enter
-        c.update(&keys[..1], false);
-        assert_eq!(c.next(None), None);
+    fn iso_enter_reports_only_a_key_that_enters_its_filled_area() {
+        // Enter 70x86 with a 12 px notch below 40 px. The key left of the
+        // lower arm may use the notch, but not the arm itself.
+        let enter = key(40, [100, 0, 70, 86], [12, 40]);
+        let hash = |x| key(50, [x, 46, 42, 40], [0, 0]);
+        assert!(overlaps(&[enter.clone(), hash(70)]).is_empty());
+        assert_eq!(overlaps(&[enter.clone(), hash(80)]), [(0, 1)]);
+        let above = key(48, [58, 0, 42, 40], [0, 0]);
+        assert!(overlaps(&[above, enter]).is_empty());
     }
 
     #[test]
-    fn crowded_layout_counts_pairs_without_storing_a_quadratic_list() {
-        let mut c = Conflicts::default();
-        let keys = vec![key(0, 0); 512];
-        c.update(&keys, false);
-        assert_eq!(c.pairs, 512 * 511 / 2);
-        assert!(!c.update(&keys, false));
-        assert_eq!(c.next(Some(511)), Some(0));
+    fn rounding_and_touching_are_not_conflicts() {
+        let row = |x| key(4, [x, 0, 42, 41], [0, 0]);
+        assert!(overlaps(&[row(0), row(42)]).is_empty());
+        assert!(overlaps(&[row(0), row(39)]).is_empty());
+        assert_eq!(overlaps(&[row(0), row(38)]), [(0, 1)]);
     }
 
     #[test]
-    fn stock_drawings_have_no_unexpected_overlaps() {
+    fn differences_follow_codes_and_ignore_labels_and_unassigned_keys() {
+        let ansi = [key(49, [0; 4], [0; 2]), key(29, [0; 4], [0; 2])];
+        let mut iso = [key(50, [0; 4], [0; 2]), key(29, [0; 4], [0; 2]), key(0, [0; 4], [0; 2])];
+        iso[1].label = "Renamed".into();
+        let ids = |a: &[Key], b: &[Key]| only_in(a, b).map(|k| k.hid).collect::<Vec<_>>();
+        assert_eq!(ids(&iso, &ansi), [50]);
+        assert_eq!(ids(&ansi, &iso), [49]);
+    }
+
+    #[test]
+    fn built_in_presets_have_no_overlapping_keys() {
         for layout in crate::layouts::Catalog::stock() {
-            let mut c = Conflicts::default();
-            if layout.name == HERO_NAME {
-                c.update(&layout.keys, false);
-                assert_eq!(c.pairs, 30);
-            }
-            c.update(&layout.keys, layout.name == HERO_NAME);
-            assert_eq!(c.pairs, 0, "{}", layout.name);
+            assert_eq!(overlaps(&layout.keys), [], "{}", layout.name);
         }
     }
 }

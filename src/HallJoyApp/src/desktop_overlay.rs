@@ -1,4 +1,4 @@
-use super::overlay_transport::{Config, Scene, Server};
+use super::overlay_transport::{Config, DataPage, Scene, Server};
 use super::*;
 use halljoy_mapping::page_controls::slider_row::Kind as RowKind;
 
@@ -240,7 +240,32 @@ impl App {
     fn overlay_scene(&self, config: &Config, index: usize) -> io::Result<Scene> {
         let layout = self.assigned.as_ref().filter(|_| config.layout.is_empty() && index == self.layout)
             .unwrap_or(&self.catalog.items[index]);
-        Scene::new(config.visual, layout, &self.document)
+        let page = config.data_page.then(|| {
+            let text = |key| locale::plain(tr(key)).into_owned();
+            let mut note = Vec::new();
+            if config.layout.is_empty() {
+                note.push(text("Same as main layout"));
+                if automatic_layout(&self.document) { note.push(text("Automatic layout")); }
+            }
+            let name = if layout.label.is_empty() { &layout.name } else { &layout.label };
+            DataPage {
+                title: if matches!(layout.brand.as_str(), "" | "Other") || name.starts_with(&layout.brand) { name.clone() }
+                    else { format!("{} {name}", layout.brand) },
+                note: note.join(" · "),
+                depths: [text("Raw press depth"), text("After curves")],
+                clear: text("Clear"),
+                chatter: text("Key chatter: the key was pressed again right after its release."),
+                reset: text("Default view"),
+                turn: text("Turn the keyboard"),
+                how: text("How to use"),
+                help: [
+                    text("Drag the background to turn the keyboard. The right mouse button turns it from any place."),
+                    text("The wheel moves the view closer or further away."),
+                    text("A key that moves without a touch shows its travel here. Calibrate the keyboard or set a deeper actuation point in its own software."),
+                ],
+            }
+        });
+        Ok(Scene::new(config.visual, &config.visible(layout), &self.document)?.with_data_page(page))
     }
 
     pub(super) fn restore_overlay(&mut self) -> io::Result<()> {
@@ -359,6 +384,8 @@ impl App {
             config.layout.clone_from(&self.overlay.config.layout);
         }
         ui.add_space(10.);
+        shown_keys(ui, &mut config.shown);
+        ui.add_space(10.);
         let editor = tr("Layout editor");
         let (_, area) = ui.allocate_space(Vec2::new(
             width.min(132_f32.max(measure(ui, editor) + 22.)),
@@ -368,6 +395,7 @@ impl App {
             self.edit = Some(LayoutEdit::new(self.overlay_layout(&config), &self.catalog, true));
         }
         ui.add_space(14.);
+        data_page(ui, &mut config.data_page, running, visible_port);
         overlay_options(ui, &mut self.typing, &mut config, running, &mut self.overlay.port_draft);
         section(ui, "Visual effects", 6.);
         let before = self.overlay.config.visual;
@@ -466,6 +494,45 @@ impl App {
         };
         self.result(result);
     }
+}
+/// The optional page with the pressed keys and their travel.
+fn data_page(ui: &mut egui::Ui, enabled: &mut bool, running: bool, port: u16) {
+    ui.halljoy_check(enabled, tr("Show pressed keys and percent at /data"));
+    ui.add_space(4.);
+    widgets::ink_label(ui, tr("For testing. The page shows every key you press, passwords too. Do not show it on a stream."), MUTED);
+    if *enabled {
+        ui.add_space(8.);
+        let url = format!("http://127.0.0.1:{port}/data");
+        ui.add_enabled_ui(running, |ui| {
+            if ui.halljoy_button(tr("Open key data")).on_hover_text(&url).clicked() {
+                links::open(ui.ctx(), &url, &tr("Input Overlay could not complete the action.\n\n{0}").replace("{0}", &url));
+            }
+        });
+    }
+    ui.add_space(14.);
+}
+
+// USB HID keyboard usages of the offered key sets.
+const WASD: &[u16] = &[0x1A, 0x04, 0x16, 0x07];
+const ARROWS: &[u16] = &[0x52, 0x50, 0x51, 0x4F];
+
+fn shown_keys(ui: &mut egui::Ui, shown: &mut Vec<u16>) {
+    let sets: [(&str, &[u16]); 3] = [("All", &[]), ("WASD", WASD), ("Arrow keys", ARROWS)];
+    let current = sets.iter().find(|(_, keys)| *keys == shown.as_slice()).map_or("Custom", |s| s.0);
+    let widest = sets.iter().map(|s| measure(ui, tr(s.0))).fold(measure(ui, tr("Custom")), f32::max);
+    let title = row(ui, 20.);
+    caption(ui, title, tr("Shown keys"));
+    ui.add_space(6.);
+    let (_, area) = ui.allocate_space(Vec2::new(ui.available_width().min(180_f32.max(widest + 34.)), 26.));
+    let face = combo_face(ui, area, "overlay-shown-keys", tr(current));
+    combo_popup(&face, area.width(), |ui, h| {
+        for (name, keys) in sets {
+            if combo_item(ui, h, current == name, tr(name)).clicked() {
+                *shown = keys.to_vec();
+                ui.close();
+            }
+        }
+    });
 }
 fn section(ui: &mut egui::Ui, key: &str, gap: f32) {
     let rect = row(ui, 20.);
@@ -855,13 +922,9 @@ fn overlay_color(ui: &mut egui::Ui, typing: &mut Vec<egui::Id>, key: &str, rgb: 
     }
     caption(ui, at(layout.label), tr("HEX"));
     let painter = ui.painter();
-    painter.rect(
-        at(layout.preview).shrink(2. * px),
-        2.,
-        paint_rgb(*rgb),
-        Stroke::new(px, BORDER),
-        egui::StrokeKind::Inside,
-    );
+    let preview = at(layout.preview).shrink(2. * px);
+    painter.add(themes::original(egui::Shape::rect_filled(preview, 2., paint_rgb(*rgb))));
+    painter.rect_stroke(preview, 2., Stroke::new(px, BORDER), egui::StrokeKind::Inside);
     palette_image(
         ui,
         id.with("sv"),

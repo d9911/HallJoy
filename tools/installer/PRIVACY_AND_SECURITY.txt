@@ -14,6 +14,13 @@ can also control the gamepad. Input blocking depends on your settings.
 ViGEmBus driver installation is a separate action inside HallJoy and requires
 its own Windows administrator approval. Setup does not grant that approval.
 
+Internet
+HallJoy contacts GitHub only if you click "Check for updates" or turn on "Check for
+updates at startup" or "Check once a day" in Global settings. Both are off by default.
+GitHub sees the IP address and the name HallJoy-Update-Check.
+The check downloads and installs nothing. A copy installed by this setup opens
+the release page and is updated by running the newer setup.
+
 Local data
 Settings, profiles, layouts and curves are stored in %LOCALAPPDATA%\HallJoy,
 separately from program files. A HallJoy.portable marker beside an EXE selects

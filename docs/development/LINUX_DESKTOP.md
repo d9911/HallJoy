@@ -40,27 +40,38 @@ you no longer want. Deleting the image leaves profiles and grants intact.
 
 Run `uname -m` to choose the package for your system.
 
-| Machine | Portable archive | Debian / Ubuntu | Fedora |
-| --- | --- | --- | --- |
-| x86_64 | HallJoy-Linux-x86_64.tar.gz | HallJoy-Linux-amd64.deb | HallJoy-Linux-x86_64.rpm |
-| aarch64 | HallJoy-Linux-aarch64.tar.gz | HallJoy-Linux-arm64.deb | HallJoy-Linux-aarch64.rpm |
+| Format | x86_64 | aarch64 |
+| --- | --- | --- |
+| Any distribution, one file | HallJoy-Linux-x86_64.AppImage | HallJoy-Linux-aarch64.AppImage |
+| Debian / Ubuntu | HallJoy-Linux-amd64.deb | HallJoy-Linux-arm64.deb |
+| Fedora | HallJoy-Linux-x86_64.rpm | HallJoy-Linux-aarch64.rpm |
+| Arch Linux | HallJoy-Linux-x86_64.pkg.tar.zst | HallJoy-Linux-aarch64.pkg.tar.zst |
+| Portable archive | HallJoy-Linux-x86_64.tar.gz | HallJoy-Linux-aarch64.tar.gz |
 
 Choose one format. Use a package from a trusted source and check its published
 SHA-256 before installation. Run HallJoy as your regular desktop user.
 
+* Make the AppImage executable with `chmod +x HallJoy-Linux-*.AppImage` and
+  start it. If the system has no FUSE, add `--appimage-extract-and-run`.
 * Extract the portable archive, open a terminal in that folder and run
   `./halljoy-linux`. Use `./halljoy-linux` in place of `halljoy-linux` in
   the commands below.
 * On Debian or Ubuntu, open the matching DEB in the system package manager.
 * On a Fedora desktop, open the matching RPM in the system package manager.
+* On Arch Linux, run `sudo pacman -U` with the package file name.
 
-The DEB and RPM add **HallJoy** to the application menu, install its device
-access helper and keep this guide under `/usr/share/doc/halljoy/`. All three
+The DEB, RPM and Arch packages add **HallJoy** to the application menu, install its device
+access helper and keep this guide under `/usr/share/doc/halljoy/`. All
 formats contain the same executables per architecture. Installation creates
 no device grants. On first launch, see [Device access](#device-access) if
 the keyboard or virtual gamepad is unavailable. Before uninstalling, remove
 any grants you chose if you no longer need them. Package removal leaves your
 profiles, settings and locally approved rules intact.
+
+**Global settings > Check for updates** can update the portable archive in place and
+download the next `.deb` for the system installer. It needs `curl` or `wget`. For the
+RPM, Arch package and AppImage it opens the release page. Restart HallJoy after installing
+a package. The old portable program stays beside the new one as `HallJoy.previous`.
 
 ## Build and package
 
@@ -72,6 +83,12 @@ cargo fetch --locked --target x86_64-unknown-linux-gnu --target aarch64-unknown-
 cargo build --locked --release --bins --manifest-path src/HallJoyLinux/Cargo.toml
 python3 tools/package_linux.py "$CARGO_TARGET_DIR/release/halljoy-linux" --deb "build/packages/HallJoy-Linux-$(dpkg --print-architecture).deb"
 ```
+
+To write every format at once, use `--all-formats build/packages`. This needs
+Python 3.14, or an older one with the `zstandard` library or the `zstd` program, and
+network access for the first AppImage. Its runtime and its three libraries from
+Ubuntu 22.04 are pinned by SHA-256. Python writes every format itself, so any system can
+package the binaries of both processors. `BUILD.cmd` does it on Windows without WSL.
 
 Omit `--deb` for a portable archive only. To build an RPM on Linux, install
 `rpmbuild` and `rpm`, then use `--rpm build/packages/HallJoy-Linux-x86_64.rpm`
@@ -96,6 +113,35 @@ put the executable in a directory on your desktop session's `PATH` and install
 `~/.local/share/icons/hicolor/256x256/apps/`. For a desktop session without that
 directory on its PATH, replace `Exec` in the installed entry with the absolute
 path to the executable.
+
+### Arch Linux
+
+The [PKGBUILD](../../src/HallJoyLinux/packaging/arch/PKGBUILD) builds the released
+tag it names and installs the same files as the Debian package. Run it as a
+regular user in its own folder.
+
+```sh
+cd src/HallJoyLinux/packaging/arch
+makepkg -s
+```
+
+Review the package, then install it with `sudo pacman -U` and the file name
+that makepkg printed. The package grants no device access. See
+[Device access](#device-access).
+
+The Arch package also contains an optional user service that runs HallJoy
+without a window, using your saved settings and bindings. It is disabled
+after installation. Close the HallJoy window and turn off its autostart
+option first, otherwise two copies read the same keyboard.
+
+```sh
+systemctl --user enable --now halljoy.service
+systemctl --user disable --now halljoy.service
+```
+
+Stopping the service releases its virtual gamepads. If the desktop does not
+start `graphical-session.target`, use `systemctl --user start halljoy.service`
+after login.
 
 ### Build an AppImage on Linux
 
@@ -368,7 +414,7 @@ left alone.
 
 For DEB and RPM, this flow needs the installed helper, [polkit](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html)
 with a desktop authentication agent, systemd-logind and udev. The portable
-archive does not elevate an executable from a user-writable directory.
+archive and the AppImage do not elevate an executable from a user-writable directory.
 Where automatic setup is unavailable, choose **Copy rules** for an
 administrator to review. The DEB or RPM installs the helper at
 `/usr/lib/halljoy/halljoy-access` with ordinary executable permissions.

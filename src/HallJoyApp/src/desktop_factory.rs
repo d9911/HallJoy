@@ -8,6 +8,7 @@ static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 #[cfg(not(target_os = "android"))]
 pub(crate) fn restart_if_requested() -> io::Result<()> {
     use std::sync::atomic::Ordering;
+    if updates::install_if_requested()? { return Ok(()); }
     if !RESTART.swap(false, Ordering::AcqRel) { return Ok(()); }
     host::restart()
 }
@@ -39,7 +40,7 @@ impl App {
         let opacity = if self.store.read_only() { 0.45 } else { 1. };
         let ink = |r,g,b| Color32::from_rgb(r,g,b).gamma_multiply(opacity);
         let painter = ui.painter();
-        painter.rect(rect, 7., ink(108,35,43), Stroke::new(1., ink(222,78,91)), egui::StrokeKind::Inside);
+        painter.rect(rect, 7., ink(108,35,43), Stroke::new(1.0_f32, ink(222,78,91)), egui::StrokeKind::Inside);
         paint_caption(painter, rect, name, 14., ink(255,238,240), CENTER_CAPTION);
         if enabled && reply.clicked() {
             match prompts::reset(ui.ctx(), locale::native("Reset all HallJoy settings"), locale::native(CONFIRM)) {

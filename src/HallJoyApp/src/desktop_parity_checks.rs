@@ -372,7 +372,8 @@ fn yellow_banners_dispatch_open_and_save_as_independently() {
         };
         let (idle, id) = frame(vec![]);
         assert!(idle == LogAction::Poll);
-        let hit = |name| ctx.read_response(id.with(tr(name))).map(|r| r.rect);
+        // Button IDs use the English key, so they do not depend on the language.
+        let hit = |name: &str| ctx.read_response(id.with(name)).map(|r| r.rect);
         let open = hit("Open log").unwrap();
         let save = hit("Save log as...");
         assert_eq!(save.is_some(), yellow, "mask {flags}, failure {failure}");

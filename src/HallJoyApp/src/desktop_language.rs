@@ -7,6 +7,7 @@ thread_local! {
     static CURRENT: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Text for the interface. Pass it through `plain` before giving it to the system.
 pub(super) fn tr(key: &str) -> &str {
     scripts::text(key).unwrap_or_else(|| native(key))
 }
@@ -69,6 +70,8 @@ impl RuntimeNotice {
 }
 
 const HELP_DELAY: f64 = 1.8;
+/// Rows of the language list that are visible at once.
+const LANGUAGE_ROWS: f32 = 12.;
 
 #[derive(Clone, Copy)]
 struct Hover {
@@ -184,12 +187,14 @@ impl App {
         let width = face.width();
         let response = combo_face(ui, face, "language", scripts::name(self.language));
         combo_popup(&response, width, |ui, height| {
-            let mut list = egui::ScrollArea::vertical().max_height(height * 12.);
-            if response.clicked() {
-                list = list.vertical_scroll_offset((height * self.language as f32 - ui.available_height().min(height * 12.) * 0.5).max(0.));
-            }
-            list.show(ui, |ui| for i in 0..LANGUAGES.len() {
-                if combo_item(ui, height, self.language == i, scripts::name(i)).clicked() {
+            egui::ScrollArea::vertical().max_height(height * LANGUAGE_ROWS).show(ui, |ui| for i in 0..LANGUAGES.len() {
+                let item = combo_item(ui, height, self.language == i, scripts::name(i));
+                // Open the long list at the current language.
+                if self.language == i && ui.memory_mut(|m| !std::mem::replace(
+                    m.data.get_temp_mut_or_default::<bool>(ui.id().with("shown")), true)) {
+                    item.scroll_to_me(Some(egui::Align::Center));
+                }
+                if item.clicked() {
                     if self.language != i {
                         let result = self.change_language(i).map_err(|error| invalid(format!("{}\n{error}",
                         tr("Could not save the language. Your previous language is still selected."))));
@@ -329,9 +334,10 @@ mod tests {
     fn mobile_locale_list_preserves_script_region_and_order() {
         let choice = |tags: &str| language::select(None, &android_languages(tags));
         assert_eq!(choice("zh-Hans-HK,en-US"), 8);
-        assert_eq!(choice("ar-EG,zh-CN,ko-KR"), 13);
-        assert_eq!(choice("zh-Hant-CN,ja-JP,en-US"), 12);
-        assert_eq!(choice("zh-TW,fr-FR"), 12);
+        assert_eq!(choice("eo,zh-CN,ko-KR"), 8);
+        let traditional = LANGUAGES.iter().position(|row| row.0 == "zh-TW").unwrap();
+        assert_eq!(choice("zh-Hant-CN,ja-JP,en-US"), traditional);
+        assert_eq!(choice("zh-TW,fr-FR"), traditional);
         assert_eq!(choice("de-AT,ja-JP"), 7);
         assert_eq!(choice(""), 0);
         assert_eq!(language::select(Some("en"), &android_languages("zh-SG")), 0);

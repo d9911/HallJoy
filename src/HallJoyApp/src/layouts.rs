@@ -4,7 +4,7 @@ pub(crate) mod checks;
 mod factory_enter;
 
 use crate::{
-    profiles::read_profile,
+    profiles::{read_profile, read_profile_within},
     store::invalid,
 };
 #[cfg(test)]
@@ -139,6 +139,10 @@ const fn fizz_regional<const N: usize>(br: bool) -> [BuiltinKey; N] {
     assert!(out == N);
     keys
 }
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../HallJoyApp/catalog/gamakay_tk75_uk.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../HallJoyApp/catalog/manual_layouts.rs"));
+const TK75_HE_V2_UK: &str = "GamaKay TK75 HE V2 UK ISO";
+
 // ATK Hub 3.2.35 rs8_air.json. Rows below the function keys share
 // Hex80 coordinates, with Menu between right Alt and Fn. RS8 has
 // separate F-key groups and no Hex80 media key after F12.
@@ -226,10 +230,6 @@ const fn mx82_layout<const N: usize>(de: bool) -> [BuiltinKey; N] {
     assert!(n == N);
     keys
 }
-
-include!("../catalog/gamakay_tk75_uk.rs");
-include!("../catalog/manual_layouts.rs");
-const TK75_HE_V2_UK: &str = "GamaKay TK75 HE V2 UK ISO";
 
 static NATIVE: &[Builtin] = &[
     Builtin {
@@ -325,6 +325,10 @@ pub(crate) fn factory_name(name: &str) -> bool {
 pub const DEFAULT: &str = "Generic 100% ANSI";
 const RETIRED_K4: &str = "Keychron K4 HE";
 const REPLACEMENT_K4: &str = "Keychron K4 HE ANSI - Imported";
+/// Directory entries examined in the Layouts folder, including unusable ones.
+const MAX_CATALOG_ENTRIES: usize = 2048;
+/// Total size of the custom layout files read at startup, in MiB.
+const MAX_CATALOG_MIB: u64 = 64;
 
 fn display_name(name:&str,brand:&str)->String{
     if brand == "Akko" && name.eq_ignore_ascii_case(AKKO_75_GROUP) {
@@ -471,12 +475,31 @@ impl Catalog {
     }
 
     pub fn load(directory: &Path) -> io::Result<Self> {
+        Self::load_within(directory, MAX_CATALOG_ENTRIES, MAX_CATALOG_MIB * 1024 * 1024)
+    }
+
+    /// Built-in presets only, with a single reason instead of a partial import.
+    fn without_custom(reason: String) -> Self {
+        let mut items: Vec<_> = Self::stock().collect();
+        Self::sort(&mut items);
+        Self { items, warnings: vec![format!("Custom layouts were not loaded: {reason}")] }
+    }
+
+    fn sort(items: &mut [Layout]) {
+        items.sort_by(|a, b| (&a.brand, &a.label).cmp(&(&b.brand, &b.label)));
+    }
+
+    fn load_within(directory: &Path, max_entries: usize, mut remaining: u64) -> io::Result<Self> {
         let mut items: Vec<_> = Self::stock().collect();
         let mut warnings = Vec::new();
         let mut custom = std::collections::BTreeSet::new();
         match fs::read_dir(directory) {
             Ok(entries) => {
-                let mut entries = entries.collect::<io::Result<Vec<_>>>()?;
+                let mut entries = entries.take(max_entries + 1).collect::<io::Result<Vec<_>>>()?;
+                if entries.len() > max_entries {
+                    return Ok(Self::without_custom(
+                        format!("the folder has more than {max_entries} entries.")));
+                }
                 entries.sort_by_key(|e| e.file_name());
                 for entry in entries {
                     let path = entry.path();
@@ -488,7 +511,7 @@ impl Catalog {
                     if path.file_stem().is_some_and(|stem|stem.eq_ignore_ascii_case(RETIRED_K4)) {
                         continue;
                     }
-                    match Layout::load(&path) {
+                    match Layout::load_within(&path, &mut remaining) {
                         Ok(layout) if layout.unedited_merged_source() => continue,
                         Ok(layout) if custom.insert(layout.name.to_ascii_lowercase()) => {
                             // A saved edit of a factory preset takes precedence, just as on Windows.
@@ -499,6 +522,10 @@ impl Catalog {
                             }
                         }
                         Ok(_) => warnings.push(format!("Duplicate layout: {}", path.display())),
+                        Err(error) if error.kind() == io::ErrorKind::QuotaExceeded => {
+                            return Ok(Self::without_custom(
+                                format!("the files exceed {MAX_CATALOG_MIB} MiB in total.")));
+                        }
                         Err(error) => warnings.push(format!("{}: {error}", path.display())),
                     }
                 }
@@ -506,7 +533,7 @@ impl Catalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        items.sort_by(|a, b| (&a.brand, &a.label).cmp(&(&b.brand, &b.label)));
+        Self::sort(&mut items);
         Ok(Self { items, warnings })
     }
 
@@ -544,11 +571,23 @@ impl Layout {
         Self::decode(path, &Self::file_bytes(path)?)
     }
 
+    fn load_within(path: &Path, remaining: &mut u64) -> io::Result<Self> {
+        Self::require_regular(path)?;
+        let bytes = read_profile_within(path, true, remaining)?
+            .ok_or_else(|| invalid("Missing layout file."))?;
+        Self::decode(path, &bytes)
+    }
+
     pub(crate) fn file_bytes(path: &Path) -> io::Result<Vec<u8>> {
+        Self::require_regular(path)?;
+        read_profile(path, true)?.ok_or_else(|| invalid("Missing layout file."))
+    }
+
+    fn require_regular(path: &Path) -> io::Result<()> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(invalid("Layout must be a regular file."));
         }
-        read_profile(path, true)?.ok_or_else(|| invalid("Missing layout file."))
+        Ok(())
     }
 
     pub(crate) fn decode(path: &Path, bytes: &[u8]) -> io::Result<Self> {
@@ -833,6 +872,34 @@ mod tests {
         assert_eq!(updated.items.len(), catalog.items.len() + 1);
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_budget_keeps_the_builtin_presets_when_exceeded() {
+    let dir = std::env::temp_dir().join(format!("halljoy-layout-budget-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let stock = Catalog::stock().count();
+    let valid = b"[LayoutPreset]\nCount=1\nK0=4|1|10|40|40|A\n";
+    fs::write(dir.join("A.ini"), valid).unwrap();
+    fs::write(dir.join("B.ini"), b"broken").unwrap();
+    fs::write(dir.join("C.ini"), b"").unwrap();
+    fs::write(dir.join("Z.ini"), valid).unwrap();
+    let total = (2 * valid.len() + 6) as u64;
+
+    // Exactly at both limits: broken files are reported one by one.
+    let full = Catalog::load_within(&dir, 4, total).unwrap();
+    assert_eq!((full.items.len(), full.warnings.len()), (stock + 2, 2));
+
+    // One entry or one byte more: no partial import and a single reason.
+    for (entries, bytes) in [(3, total), (4, total - 1), (4, 0)] {
+        let kept = Catalog::load_within(&dir, entries, bytes).unwrap();
+        assert_eq!((kept.items.len(), kept.warnings.len()), (stock, 1));
+        assert!(kept.index("A").is_none());
+        assert!(kept.index(DEFAULT).is_some());
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]

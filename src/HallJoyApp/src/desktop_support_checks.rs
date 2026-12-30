@@ -85,7 +85,8 @@ fn buttons(painter: &egui::Painter, dpi: u32, index: usize) -> io::Result<()> {
     let empty = |r: Rect| r.width() <= 0 || r.height() <= 0;
     for width in [300, 420, 820, 1100].map(|w| scale(dpi, w)) {
         for kind in [Kind::Prompt, Kind::Details, Kind::LogOnly, Kind::ModeAndLog] {
-            let dismissible = kind == Kind::Details;
+            // The invitation and the hardware review can be closed.
+            let dismissible = matches!(kind, Kind::Prompt | Kind::Details);
             let export = matches!(kind, Kind::Details | Kind::LogOnly);
             let (plan, save_rect) = layout_with_save(
                 &Metrics {
@@ -105,6 +106,14 @@ fn buttons(painter: &egui::Painter, dpi: u32, index: usize) -> io::Result<()> {
                 |title, _| scale(dpi, if title { 28 } else { 20 }),
             );
             let invite = matches!(kind, Kind::Prompt | Kind::Details);
+            if empty(plan.close) == dismissible
+                || [plan.title, plan.body, plan.qr].iter().any(|r| !empty(plan.close.intersect(*r)))
+            {
+                return Err(io::Error::other(format!(
+                    "support banner close button, language {index}, DPI {dpi}, width {width}, kind {}",
+                    kind as u32
+                )));
+            }
             let mut occupied = vec![plan.close, plan.qr];
             for (rect, required, caption, inset) in [
                 (plan.join, invite, join, 24),

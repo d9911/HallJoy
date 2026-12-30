@@ -369,7 +369,7 @@ impl Editor {
                 // Vector arrows stay legible with any installed or embedded font.
                 let dy = if upper { -4. } else { 4. };
                 let tip = dot + Vec2::new(0., dy);
-                let stroke = Stroke::new(1.5, ink);
+                let stroke = Stroke::new(1.5_f32, ink);
                 ui.painter().line_segment([dot - Vec2::new(0., dy), tip], stroke);
                 for dx in [-3., 3.] {
                     ui.painter().line_segment([tip, dot + Vec2::new(dx, 0.)], stroke);

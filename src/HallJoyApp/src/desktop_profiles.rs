@@ -1,5 +1,5 @@
 #[path = "desktop_shortcuts.rs"]
-mod shortcuts;
+pub(super) mod shortcuts;
 #[cfg(not(target_os = "android"))]
 #[path = "desktop_dialogs.rs"]
 mod dialogs;
@@ -483,7 +483,7 @@ impl App {
                 .show(context, |ui| {
                     Frame::new()
                         .fill(PANEL)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(6)
                         .inner_margin(10)
                         .show(ui, |ui| {

@@ -4,7 +4,7 @@ These presets describe key positions only. They do not identify a keyboard,
 read analog travel or change its support status. Select them manually with
 **Automatic layout** turned off. None has been checked on hardware.
 
-The drawings and photo references come from [d9911, PR #24](https://github.com/PashOK7/HallJoy/pull/24).
+Each row, key width and printed label was compared with the linked photo.
 Key codes are the standard usages of the printed labels, not values read from
 a device. Vertical spacing of a separated function row is approximate.
 

@@ -45,7 +45,7 @@ impl Menu {
         } else { ACCENT };
         let c = apply.center();
         ui.painter().line(vec![c + Vec2::new(-6., 0.), c + Vec2::new(-2., 4.),
-            c + Vec2::new(6., -5.)], Stroke::new(1.8, ink));
+            c + Vec2::new(6., -5.)], Stroke::new(1.8_f32, ink));
         if cancel {
             *self = Self::Idle;
             ui.ctx().request_repaint();

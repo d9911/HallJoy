@@ -53,7 +53,7 @@ try {
         Write-Output 'Already up to date (SHA-256 verified).'
         return
     }
-    if ($CheckOnly) { Write-Output 'Update available. Run Update.cmd to install it.'; return }
+    if ($CheckOnly) { Write-Output 'Update available. Run command/UpdatePortable.cmd to install it.'; return }
     if (Get-Process -Name HallJoy -ErrorAction SilentlyContinue) { throw 'Close HallJoy before updating.' }
     New-Item -ItemType Directory -Path $directoryPath -Force | Out-Null
     $stage = Join-Path $directoryPath ('.update-' + [Guid]::NewGuid().ToString('N'))
@@ -78,7 +78,7 @@ try {
     @{ version = $release.tag_name; sha256 = $expected; url = $uri.AbsoluteUri } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directoryPath 'release.json') -Encoding UTF8
     Write-Output ('Updated portable HallJoy. Previous files: ' + $backup)
-    Write-Output 'Settings and profiles were preserved. Run Start.cmd.'
+    Write-Output 'Settings and profiles were preserved. Run command/StartPortable.cmd.'
 } catch {
     if ($replaced) { Write-Error ('The EXE was updated, but recording release metadata failed: ' + $_.Exception.Message) }
     else { Write-Error ('Portable update failed: ' + $_.Exception.Message) }

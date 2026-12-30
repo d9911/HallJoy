@@ -15,7 +15,7 @@ use halljoy_mapping::{
     Depths,
     gamepad_profile::ProfileDocument,
     overlay_http::{self, MAX_REQUEST, ParseError, Request},
-    overlay_state::{LayoutKey, Settings, halljoy_overlay_refresh_interval_v1, write_layout_state},
+    overlay_state::{LayoutKey, Settings, halljoy_overlay_refresh_interval_v1, write_label, write_layout_state},
 };
 
 use super::PreviewCurve;
@@ -28,6 +28,17 @@ mod stream;
 mod accept;
 
 const HTML: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../HallJoyApp/catalog/input_overlay.html"));
+/// The keyboard with pressed keys and their travel. Served only if the user asks for it.
+const DATA_HTML: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../HallJoyApp/catalog/input_data.html"));
+/// The pages run their own inline script, talk only to this server and stay out of frames.
+/// Styles are not limited, because OBS adds the user's CSS to the page.
+const PAGE_POLICY: &str = "script-src 'unsafe-inline'; connect-src 'self'; object-src 'none'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// Travel below 1% is noise of an analog key at rest.
+const PRESSED_MILLI: u16 = 10;
+/// A client without a valid session keeps its slot at least this long. After that
+/// it makes room if all slots are taken, so that strangers cannot lock out OBS.
+const STRANGER_TIME: Duration = Duration::from_secs(1);
 const MAX_CLIENTS: usize = overlay_http::CLIENT_LIMIT;
 const IDLE_TIMEOUT: Duration = Duration::from_millis(overlay_http::CLIENT_IDLE_MS as u64);
 const IO_TIMEOUT: Duration = Duration::from_millis(100);
@@ -47,7 +58,19 @@ pub(crate) struct Config {
     pub port: u16,
     pub auto_start: bool,
     pub layout: String,
+    /// HID codes sent to the browser. Empty means every key of the layout.
+    pub shown: Vec<u16>,
+    /// Serve the pressed keys and their travel at /data. Off unless turned on.
+    pub data_page: bool,
     pub visual: Settings,
+}
+
+/// Decimal HID codes separated by commas. An unreadable list hides the keys
+/// instead of silently publishing all of them.
+fn parse_shown(list: &str) -> Vec<u16> {
+    if list.trim().is_empty() { return Vec::new(); }
+    let codes: Vec<_> = list.split(',').filter_map(|code| code.trim().parse().ok()).collect();
+    if codes.is_empty() { vec![0] } else { codes }
 }
 
 impl Config {
@@ -77,6 +100,8 @@ impl Config {
             port: unsigned("Port", 8765).clamp(1, u16::MAX as u32) as u16,
             auto_start: number("AutoStart", 0) != 0,
             layout: field("LayoutPresetName").unwrap_or_default().to_owned(),
+            data_page: number("DataPage", 0) == 1,
+            shown: parse_shown(field("ShownKeys").unwrap_or_default()),
             visual: Settings {
                 tick: 0,
                 accent: unsigned("AccentColor", 0x00ff72) & 0x00ff_ffff,
@@ -93,11 +118,27 @@ impl Config {
         }
     }
 
+    /// Drop hidden keys before a scene exists, so that no label, code or depth
+    /// of a hidden key can reach any response. Distances are preserved.
+    pub fn visible<'a>(&self, layout: &'a Layout) -> std::borrow::Cow<'a, Layout> {
+        if self.shown.is_empty() { return std::borrow::Cow::Borrowed(layout); }
+        let mut layout = layout.clone();
+        layout.keys.retain(|key| key.hid != 0 && self.shown.contains(&key.hid));
+        for axis in 0..2 {
+            let start = layout.keys.iter().map(|key| key.rect[axis]).min().unwrap_or(0);
+            for key in &mut layout.keys { key.rect[axis] -= start; }
+        }
+        std::borrow::Cow::Owned(layout)
+    }
+
     pub fn write(&self, doc: &mut ProfileDocument) {
         doc.set("InputOverlay", "LayoutPresetName", &self.layout);
+        let shown: Vec<_> = self.shown.iter().map(u16::to_string).collect();
+        doc.set("InputOverlay", "ShownKeys", shown.join(","));
         for (key, value) in [
             ("StrengthScaleVersion", 5),
             ("AutoStart", u32::from(self.auto_start)),
+            ("DataPage", u32::from(self.data_page)),
             ("Port", u32::from(self.port)),
             ("FillDirection", self.visual.top_down),
             ("UseRawDepth", self.visual.raw_depth),
@@ -125,9 +166,25 @@ struct Key {
     curve: PreviewCurve,
 }
 
+/// Names and labels of the /data page, in the language of HallJoy.
+#[derive(Default)]
+pub(crate) struct DataPage {
+    pub title: String,
+    pub note: String,
+    /// Names of the raw and the mapped depth.
+    pub depths: [String; 2],
+    pub clear: String,
+    pub chatter: String,
+    pub reset: String,
+    pub turn: String,
+    pub how: String,
+    pub help: [String; 3],
+}
+
 pub(crate) struct Scene {
     settings: Settings,
     keys: Vec<Key>,
+    data_page: Option<DataPage>,
 }
 
 impl Scene {
@@ -149,7 +206,71 @@ impl Scene {
                 })
             })
             .collect::<io::Result<_>>()?;
-        Ok(Self { settings, keys })
+        Ok(Self { settings, keys, data_page: None })
+    }
+
+    pub fn with_data_page(self, data_page: Option<DataPage>) -> Self { Self { data_page, ..self } }
+
+    /// What the /data page draws: the keyboard without any key values.
+    fn data_scene(&self, out: &mut Vec<u8>, page: &DataPage) -> io::Result<()> {
+        let text = |out: &mut Vec<u8>, name: &str, value: &str| {
+            write!(out, r#""{name}":""#)?;
+            write_label(out, value)?;
+            out.write_all(b"\",")
+        };
+        out.push(b'{');
+        for (name, value) in [("title", &page.title), ("note", &page.note), ("clear", &page.clear), ("chatter", &page.chatter),
+            ("reset", &page.reset), ("turn", &page.turn), ("how", &page.how)] {
+            text(out, name, value)?;
+        }
+        out.extend_from_slice(br#""help":["#);
+        for (index, line) in page.help.iter().enumerate() {
+            out.extend_from_slice(if index == 0 { b"\"" } else { b",\"" });
+            write_label(out, line)?;
+            out.push(b'"');
+        }
+        out.extend_from_slice(br#"],"depths":[""#);
+        write_label(out, &page.depths[0])?;
+        out.extend_from_slice(br#"",""#);
+        write_label(out, &page.depths[1])?;
+        let [_, r, g, b] = self.settings.accent.to_be_bytes();
+        let depth = if self.settings.raw_depth != 0 { "raw" } else { "out" };
+        write!(out, r#""],"depth":"{depth}","topDown":{},"accent":[{r},{g},{b}],"keys":["#, self.settings.top_down != 0)?;
+        for (index, key) in self.keys.iter().enumerate() {
+            if index != 0 { out.push(b','); }
+            out.push(b'{');
+            text(out, "label", &key.label)?;
+            let ([x, y, w, h], [notch_w, notch_y]) = (key.rect, key.notch);
+            write!(out, r#""hid":{},"x":{x},"y":{y},"w":{w},"h":{h},"notchW":{notch_w},"notchY":{notch_y}}}"#, key.hid)?;
+        }
+        out.extend_from_slice(b"]}");
+        Ok(())
+    }
+
+    /// The pressed keys, and complete taps since the last answer.
+    fn data(&self, out: &mut Vec<u8>, now: Option<&Depths>, missed: &[Depths]) -> io::Result<()> {
+        let depth = if self.settings.raw_depth != 0 { "raw" } else { "out" };
+        write!(out, r#"{{"depth":"{depth}","keys":["#)?;
+        let entry = |out: &mut Vec<u8>, first: &mut bool, key: &Key, [raw, output]: [u16; 2]| {
+            if !std::mem::take(first) { out.push(b','); }
+            out.extend_from_slice(br#"{"label":""#);
+            write_label(out, &key.label)?;
+            write!(out, r#"","hid":{},"raw":{raw},"out":{output}}}"#, key.hid)
+        };
+        let mut first = true;
+        for key in &self.keys {
+            let values = Self::values(key, now);
+            if values[0] >= PRESSED_MILLI { entry(out, &mut first, key, values)?; }
+        }
+        out.extend_from_slice(br#"],"taps":["#);
+        first = true;
+        if let Some(now) = now {
+            for (_, key, values) in self.taps(now, missed) {
+                if values[0] >= PRESSED_MILLI { entry(out, &mut first, key, values)?; }
+            }
+        }
+        out.extend_from_slice(b"]}");
+        Ok(())
     }
 
     // Camera geometry and style only change on scene replacement. Keep the
@@ -174,17 +295,21 @@ impl Scene {
     // only complete, physically measured taps between two neutral samples.
     // The main payload is always current, including a real release.
     fn append_taps(&self, out: &mut Vec<u8>, now: &Depths, missed: &[Depths]) {
-        let Some((base, rest)) = missed.split_first() else { return };
-        for (index, key) in self.keys.iter().enumerate() {
-            let id = key.hid as usize;
-            if id == 0 || id >= now.len() || base[id] != 0. || now[id] != 0. { continue; }
-            let Some(peak) = rest.iter().max_by(|a,b| a[id].total_cmp(&b[id])) else { continue };
-            if peak[id] <= 0. { continue; }
-            let [raw, mapped] = Self::values(key, Some(peak));
+        for (index, _, [raw, mapped]) in self.taps(now, missed) {
             if let Ok(index) = u16::try_from(index) {
                 for value in [index, raw, mapped] { out.extend_from_slice(&value.to_le_bytes()); }
             }
         }
+    }
+
+    fn taps<'a>(&'a self, now: &'a Depths, missed: &'a [Depths]) -> impl Iterator<Item = (usize, &'a Key, [u16; 2])> {
+        let (base, rest) = missed.split_first().unwrap_or((now, &[]));
+        self.keys.iter().enumerate().filter_map(move |(index, key)| {
+            let id = key.hid as usize;
+            if id == 0 || id >= now.len() || base[id] != 0. || now[id] != 0. { return None; }
+            let peak = rest.iter().max_by(|a,b| a[id].total_cmp(&b[id]))?;
+            (peak[id] > 0.).then(|| (index, key, Self::values(key, Some(peak))))
+        })
     }
 
     fn json(&self, out: &mut Vec<u8>, tick: u64, depths: Option<&Depths>) -> io::Result<()> {
@@ -307,8 +432,28 @@ fn transient_accept(error: &io::Error) -> bool {
         | io::ErrorKind::ConnectionReset)
 }
 
+struct Client {
+    socket: TcpStream,
+    job: JoinHandle<()>,
+    /// Sent a request with the session cookie, like every page of this server.
+    known: Arc<AtomicBool>,
+    since: Instant,
+}
+
+/// Close the oldest client that never showed a session, and return its slot.
+fn evict(clients: &mut [Option<Client>]) -> Option<usize> {
+    let index = clients.iter().enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().map(|client| (i, client)))
+        .filter(|(_, client)| !client.known.load(Relaxed) && client.since.elapsed() >= STRANGER_TIME)
+        .min_by_key(|(_, client)| client.since)?.0;
+    let client = clients[index].take()?;
+    // This ends its read at once. A write ends within IO_TIMEOUT.
+    let _ = client.socket.shutdown(std::net::Shutdown::Both);
+    let _ = client.job.join();
+    Some(index)
+}
+
 fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
-    type Client = (TcpStream, JoinHandle<()>);
     let mut clients: [Option<Client>; MAX_CLIENTS] = std::array::from_fn(|_| None);
     let result = loop {
         if shared.stop.load(Relaxed) {
@@ -318,14 +463,16 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
             Ok((socket, _)) => {
                 let mut occupied = 0;
                 for (i, slot) in clients.iter_mut().enumerate() {
-                    if slot.as_ref().is_some_and(|(_, job)| job.is_finished()) {
-                        if let Some((_, job)) = slot.take() { let _ = job.join(); }
+                    if slot.as_ref().is_some_and(|client| client.job.is_finished()) {
+                        if let Some(client) = slot.take() { let _ = client.job.join(); }
                     }
                     if slot.is_some() { occupied |= 1 << i; }
                 }
-                let index = overlay_http::halljoy_overlay_slot_v1(occupied, shared.stop.load(Relaxed).into());
+                let stopping = shared.stop.load(Relaxed);
+                let mut index = overlay_http::halljoy_overlay_slot_v1(occupied, stopping.into()) as usize;
+                if index >= MAX_CLIENTS && !stopping { index = evict(&mut clients).unwrap_or(index); }
                 if accept::detach(&socket).is_err() { continue; }
-                let Some(slot) = clients.get_mut(index as usize) else {
+                let Some(slot) = clients.get_mut(index) else {
                     // Never wait on a saturated client in the accept loop.
                     // Make one best-effort write, then close without reading.
                     if !shared.stop.load(Relaxed) && socket.set_nonblocking(true).is_ok() {
@@ -337,15 +484,17 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
                 };
                 let Ok(control) = socket.try_clone() else { continue };
                 let state = Arc::clone(shared);
+                let known = Arc::new(AtomicBool::new(false));
+                let session = Arc::clone(&known);
                 if let Ok(job) = thread::Builder::new()
                     .name("halljoy-overlay-client".into())
                     .spawn(move || {
                         let mut socket = socket;
-                        let _ = serve_client(&mut socket, &state);
+                        let _ = serve_client(&mut socket, &state, &session);
                         let _ = socket.shutdown(std::net::Shutdown::Both);
                     })
                 {
-                    *slot = Some((control, job));
+                    *slot = Some(Client { socket: control, job, known, since: Instant::now() });
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -365,17 +514,17 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
     shared.stop.store(true, Relaxed);
     shared.updates.advance();
     drop(listener);
-    for (socket, task) in clients.iter().flatten() {
-        task.thread().unpark();
-        let _ = socket.shutdown(std::net::Shutdown::Both);
+    for client in clients.iter().flatten() {
+        client.job.thread().unpark();
+        let _ = client.socket.shutdown(std::net::Shutdown::Both);
     }
-    for (_, client) in clients.into_iter().flatten() {
-        let _ = client.join();
+    for client in clients.into_iter().flatten() {
+        let _ = client.job.join();
     }
     result
 }
 
-fn serve_client(mut socket: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+fn serve_client(mut socket: &mut TcpStream, shared: &Shared, known: &AtomicBool) -> io::Result<()> {
     // Winsock can inherit FIONBIO from the listening socket. The dedicated
     // worker must sleep in read with a timeout, even on an idle keep-alive.
     socket.set_nonblocking(false)?;
@@ -393,6 +542,7 @@ fn serve_client(mut socket: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         match overlay_http::parse(&buffered) {
             Ok(request) => {
                 let used = request.frame_bytes;
+                if has_session(shared, &request) { known.store(true, Relaxed); }
                 if !respond(&mut socket, shared, &request, &mut header, &mut json, &mut missed)? {
                     return Ok(());
                 }
@@ -480,6 +630,9 @@ impl<'a> Reply<'a> {
                 "Content-Type: {}\r\n",
                 "Content-Length: {}\r\n",
                 "Cache-Control: no-store\r\n",
+                "X-Content-Type-Options: nosniff\r\n",
+                "Referrer-Policy: no-referrer\r\n",
+                "Cross-Origin-Resource-Policy: same-origin\r\n",
                 "Connection: {}\r\n",
             ),
             self.status,
@@ -499,7 +652,8 @@ impl<'a> Reply<'a> {
         if let Some(token) = self.cookie {
             write!(
                 header,
-                "Set-Cookie: HallJoySession={token}; Path=/; HttpOnly; SameSite=Strict\r\n"
+                "Set-Cookie: HallJoySession={token}; Path=/; HttpOnly; SameSite=Strict\r\n\
+                Content-Security-Policy: {PAGE_POLICY}\r\n"
             )?;
         }
         header.extend_from_slice(b"\r\n");
@@ -516,6 +670,14 @@ fn cursor(query: &[u8]) -> Option<(u64, u64)> {
         s.parse::<u64>().ok()
     };
     Some((number(revision)?, number(scene)?))
+}
+
+fn has_session(shared: &Shared, request: &Request<'_>) -> bool {
+    request.cookie.is_some_and(|cookie| overlay_http::session_cookie(cookie, shared.token.as_bytes()))
+}
+
+fn current_scene(shared: &Shared) -> io::Result<(u64, Arc<Scene>)> {
+    Ok(shared.scene.lock().map_err(|_| io::Error::other("Overlay scene unavailable."))?.clone())
 }
 
 fn respond(
@@ -536,20 +698,23 @@ fn respond(
         .position(|&byte| byte == b'?')
         .unwrap_or(request.target.len());
     let path = &request.target[..cut];
-    if path == b"/" || path == b"/index.html" {
+    let data = path == b"/data" || path == b"/data/state" || path == b"/data/scene";
+    let data_off = || Reply::error("404 Not Found", b"Key data is off. Turn it on in HallJoy under Input overlay.");
+    if data && current_scene(shared)?.1.data_page.is_none() {
+        return data_off().send(socket, header, origin);
+    }
+    if path == b"/" || path == b"/index.html" || path == b"/data" {
+        let page = if data { DATA_HTML } else { HTML };
         return Reply {
             cookie: Some(&shared.token),
-            ..Reply::new("text/html; charset=utf-8", HTML, request.keep_alive)
+            ..Reply::new("text/html; charset=utf-8", page, request.keep_alive)
         }
         .send(socket, header, origin);
     }
-    if path != b"/state" && path != b"/live" && path != b"/stream" && path != b"/client_perf" {
+    if !data && path != b"/state" && path != b"/live" && path != b"/stream" && path != b"/client_perf" {
         return Reply::error("404 Not Found", b"not found").send(socket, header, origin);
     }
-    if !request
-        .cookie
-        .is_some_and(|cookie| overlay_http::session_cookie(cookie, shared.token.as_bytes()))
-    {
+    if !has_session(shared, request) {
         return Reply::error("401 Unauthorized", b"session required").send(socket, header, origin);
     }
     if path == b"/stream" {
@@ -570,6 +735,32 @@ fn respond(
         };
         return reply.send(socket, header, origin);
     }
+    if path == b"/data/scene" {
+        let (_, scene) = current_scene(shared)?;
+        let Some(page) = &scene.data_page else { return data_off().send(socket, header, origin) };
+        json.clear();
+        scene.data_scene(json, page)?;
+        return Reply::new("application/json; charset=utf-8", json, request.keep_alive).send(socket, header, origin);
+    }
+    if data {
+        // Without a position this answers at once, later calls wait for a change.
+        let query = request.target.get(cut + 1..).unwrap_or_default();
+        let position = cursor(query);
+        if !query.is_empty() && position.is_none() {
+            return Reply::error("400 Bad Request", b"invalid cursor").send(socket, header, origin);
+        }
+        if missed.capacity() == 0 { missed.reserve_exact(OVERLAY_WINDOW); }
+        let (revision, depths, _) = shared.updates.receive(position.map(|(after, _)| after), &shared.stop, Some(&mut *missed));
+        if shared.stop.load(Relaxed) { return Ok(false); }
+        let (generation, scene) = current_scene(shared)?;
+        // It may have been turned off while this request waited.
+        if scene.data_page.is_none() { return data_off().send(socket, header, origin); }
+        json.clear();
+        scene.data(json, depths.as_ref(), missed)?;
+        let mut reply = Reply::new("application/json; charset=utf-8", json, request.keep_alive);
+        reply.version = Some((revision, generation, depths.is_some()));
+        return reply.send(socket, header, origin);
+    }
     let mut previous = None;
     let mut taps = false;
     let after = if path == b"/live" {
@@ -588,11 +779,7 @@ fn respond(
     let (revision, depths, sampled) = shared.updates.receive(after, &shared.stop, taps.then_some(&mut *missed));
     let build = Instant::now();
     if shared.stop.load(Relaxed) { return Ok(false); }
-    let (generation, scene) = shared
-        .scene
-        .lock()
-        .map_err(|_| io::Error::other("Overlay scene unavailable."))?
-        .clone();
+    let (generation, scene) = current_scene(shared)?;
     json.clear();
     let mime = if previous == Some(generation) {
         scene.compact(json, depths.as_ref());
@@ -903,5 +1090,167 @@ mod tests {
         server.stop().unwrap();
         drop(slow);
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    fn two_keys() -> Layout {
+        let key = |label: &str, hid, x| crate::layouts::Key {
+            row: 1, packed_x: None, label: label.into(), hid, rect: [x, 46, 42, 40], notch: [0; 2],
+        };
+        Layout { disk: None, options: Default::default(), name: String::new(), label: String::new(),
+            brand: String::new(), keys: vec![key("W\"", 26, 0), key("D", 7, 50)] }
+    }
+
+    fn open(port: u16) -> BufReader<TcpStream> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        BufReader::new(stream)
+    }
+
+    fn session(port: u16) -> String {
+        let (headers, _) = request(&mut open(port), port, "/", None);
+        let cookie = headers.lines().find_map(|line| line.strip_prefix("Set-Cookie: ")).unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn key_data_is_served_only_while_it_is_turned_on() {
+        let mut profile = ProfileDocument::default();
+        assert!(!Config::from_document(&profile).data_page);
+        profile.set("InputOverlay", "DataPage", 1);
+        let config = Config::from_document(&profile);
+        assert!(config.data_page);
+        config.write(&mut profile);
+        assert_eq!(profile.get("InputOverlay", "DataPage"), Some("1"));
+
+        let scene = |on: bool| Scene::new(config.visual, &two_keys(), &ProfileDocument::default()).unwrap().with_data_page(on.then(|| DataPage { title: "Test \"60\"".into(), ..Default::default() }));
+        let idle = [0.; halljoy_mapping::KEY_COUNT];
+        let changes = Arc::new(OverlayUpdates::default());
+        changes.attach(Some(idle));
+        let server = Server::start(0, scene(false), Arc::clone(&changes)).unwrap();
+        let port = server.shared.port;
+        let cookie = session(port);
+        let get = |path: &str, cookie: Option<&str>| {
+            let (headers, body) = request(&mut open(port), port, path, cookie);
+            (headers, String::from_utf8(body).unwrap())
+        };
+        for path in ["/data", "/data/state", "/data/scene"] {
+            assert!(get(path, Some(&cookie)).0.starts_with("HTTP/1.1 404"), "{path}");
+        }
+
+        server.replace_scene(scene(true)).unwrap();
+        let (headers, page) = get("/data", None);
+        assert!(headers.starts_with("HTTP/1.1 200") && page.contains("/data/state"));
+        assert!(headers.contains("Content-Security-Policy: script-src 'unsafe-inline'; connect-src 'self'"));
+        assert!(headers.contains("frame-ancestors 'none'\r\n"));
+        for path in ["/data/state", "/data/scene"] {
+            assert!(get(path, None).0.starts_with("HTTP/1.1 401"), "{path}");
+        }
+        let (_, drawn) = get("/data/scene", Some(&cookie));
+        assert!(drawn.starts_with(r#"{"title":"Test \"60\"","#), "{drawn}");
+        assert!(drawn.contains(r#""depth":"raw","topDown":true,"accent":[0,255,114],"keys":[{"label":"W\"","hid":26,"x":0,"y":46,"#), "{drawn}");
+        assert!(get("/data/state?after=x", Some(&cookie)).0.starts_with("HTTP/1.1 400"));
+        let (headers, body) = get("/data/state", Some(&cookie));
+        assert_eq!(body, r#"{"depth":"raw","keys":[],"taps":[]}"#);
+
+        // Half pressed, noise on the other key, then a short tap between two answers.
+        let field = |headers: &str, name| headers.lines().find_map(|s| s.strip_prefix(name)).unwrap().to_owned();
+        let next = |headers: &str| format!("/data/state?after={}&scene=0", field(headers, "X-HallJoy-Revision: "));
+        let mut held = idle;
+        (held[26], held[7]) = (0.5, 0.004);
+        changes.publish(Some(held));
+        let (headers, body) = get(&next(&headers), Some(&cookie));
+        assert!(body.starts_with(r#"{"depth":"raw","keys":[{"label":"W\"","hid":26,"raw":500,"out":"#), "{body}");
+        assert!(body.ends_with(r#"}],"taps":[]}"#) && !body.contains(r#""D""#), "{body}");
+        changes.publish(Some(idle));
+        let (headers, _) = get(&next(&headers), Some(&cookie));
+        let mut tap = idle;
+        tap[7] = 0.8;
+        changes.publish(Some(tap));
+        changes.publish(Some(idle));
+        let (headers, body) = get(&next(&headers), Some(&cookie));
+        assert!(body.contains(r#""keys":[],"taps":[{"label":"D","hid":7,"raw":800,"#), "{body}");
+
+        // Turning it off also ends a request that is already waiting.
+        let path = next(&headers);
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| get(&path, Some(&cookie)).0);
+            thread::sleep(Duration::from_millis(50));
+            server.replace_scene(scene(false)).unwrap();
+            assert!(waiting.join().unwrap().starts_with("HTTP/1.1 404"));
+        });
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn strangers_make_room_and_known_clients_stay() {
+        let scene = Scene::new(Config::from_document(&ProfileDocument::default()).visual, &two_keys(),
+            &ProfileDocument::default()).unwrap();
+        let changes = Arc::new(OverlayUpdates::default());
+        changes.attach(Some([0.; halljoy_mapping::KEY_COUNT]));
+        let server = Server::start(0, scene, changes).unwrap();
+        let port = server.shared.port;
+        let cookie = session(port);
+        // One page of this server and enough silent connections to fill every slot.
+        let mut page = open(port);
+        assert!(request(&mut page, port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        let start = Instant::now();
+        let strangers: Vec<_> = (0..MAX_CLIENTS).map(|_| open(port)).collect();
+        thread::sleep(STRANGER_TIME + Duration::from_millis(200));
+        for _ in 0..3 {
+            assert!(request(&mut open(port), port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        }
+        assert!(request(&mut page, port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        assert!(start.elapsed() < IDLE_TIMEOUT, "the slots must not become free by themselves");
+        drop(strangers);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn hidden_keys_never_reach_json_depths_or_taps() {
+        let key = |label: &str, hid, x, notch| crate::layouts::Key {
+            row: 1, packed_x: None, label: label.into(), hid, rect: [x, 46, 42, 40], notch,
+        };
+        let layout = Layout {
+            disk: None, options: Default::default(), name: String::new(), label: String::new(),
+            brand: String::new(),
+            keys: vec![key("Secret", 20, 0, [0; 2]), key("W", 26, 90, [5, 7]),
+                key("Fn", 0, 136, [0; 2]), key("D", 7, 190, [0; 2])],
+        };
+        let mut profile = ProfileDocument::default();
+        profile.set("InputOverlay", "ShownKeys", " 26, 7,x");
+        let config = Config::from_document(&profile);
+        config.write(&mut profile);
+        assert_eq!(profile.get("InputOverlay", "ShownKeys"), Some("26,7"));
+        let scene = |config: &Config| {
+            Scene::new(config.visual, &config.visible(&layout), &ProfileDocument::default()).unwrap()
+        };
+
+        let idle = [0.; halljoy_mapping::KEY_COUNT];
+        let mut tap = idle;
+        tap[20] = 0.77;
+        let json = |scene: &Scene| {
+            let mut out = Vec::new();
+            scene.json(&mut out, 1, Some(&tap)).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let shown = scene(&config);
+        let text = json(&shown);
+        assert!(!text.contains("Secret") && !text.contains("\"hid\":20") && !text.contains("770"));
+        assert!(text.contains(r#""y":0,"x":0,"w":42,"h":40,"notchW":5,"notchY":7"#));
+        assert!(text.contains(r#""x":100,"#), "the distance between W and D is preserved");
+        let mut packet = Vec::new();
+        shown.compact(&mut packet, Some(&tap));
+        shown.append_taps(&mut packet, &idle, &[idle, tap]);
+        assert_eq!(packet, [0; 8]);
+
+        // A damaged list and a layout without these keys publish nothing.
+        for list in ["x", "99"] {
+            profile.set("InputOverlay", "ShownKeys", list);
+            assert!(scene(&Config::from_document(&profile)).keys.is_empty());
+        }
+        profile.set("InputOverlay", "ShownKeys", "");
+        let full = json(&scene(&Config::from_document(&profile)));
+        assert!(full.contains("Secret") && full.contains("770"));
+        assert_eq!(layout.keys.len(), 4);
     }
 }

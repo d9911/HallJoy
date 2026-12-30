@@ -10,6 +10,10 @@ Gatekeeper and System Integrity Protection enabled.
 For a DMG, drag HallJoy.app to Applications and eject the mounted image.
 For a ZIP, extract it and move the entire app to Applications. Open the
 copy in Applications on a trusted test Mac.
+Without a Developer ID macOS blocks the first start: open System Settings,
+Privacy & Security and choose Open Anyway. Profiles live in
+~/Library/Application Support/HallJoy. The app opens the same keyboard,
+mouse, MIDI and profile editors as on Linux.
 
 If Apple cannot verify HallJoy.app is free of malware, choose **Done**.
 Only proceed if you trust the source and have verified the download against
@@ -38,6 +42,9 @@ Profiles live in ~/Library/Application Support/HallJoy.
 4. To use MIDI, add a MIDI device. Select HallJoy (CoreMIDI) as the input
    source in a music app, or select an existing MIDI destination in HallJoy.
 5. For gamepad output the OS must permit creation of a virtual HID device.
+   Apple allows this only to an app signed with the entitlement
+   `com.apple.developer.hid.virtual.device`, which it grants to members of the
+   paid developer program on request. Builds from this repository do not have it.
    The report describes a generic controller. Game compatibility varies.
    A failed creation leaves the window, analog preview and MIDI usable.
 
@@ -84,6 +91,23 @@ playing notes can save their timing, velocity and delivery results even
 with continuous logging off. A MIDI-only save omits gamepad and sensor
 histories. Regular reports for AULA HERO84 HE can include positions, ADC
 values, calibration and travel of unbound keys. Review before sharing.
+
+## Build a disk image
+
+`BUILD.cmd` creates `build/HallJoy-macOS.dmg` and `build/HallJoy-macOS.zip` on
+Windows. `python tools/build_packages.py macos` does only this step, on any
+system. No macOS SDK is needed: `tools/macos_imports.json` names the system
+functions that HallJoy uses. If the linker reports a new one as undefined, add it
+there. The app gets an ad hoc signature without a publisher.
+
+On a Mac the tools of Apple can do it instead. An app built on the same Mac starts
+without a warning. With a Developer ID the script also signs and notarizes, so that the
+image opens everywhere; the variables are described at its top. With the Xcode command line tools, Rust and Python 3.11 or newer installed,
+run this from the source root. It creates `build/HallJoy-macOS.dmg`.
+
+```sh
+bash tools/build_macos.sh
+```
 
 ## Build with Xcode command line tools and Rust
 

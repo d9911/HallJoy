@@ -1,5 +1,5 @@
 #[path = "desktop_host.rs"]
-mod host;
+pub(crate) mod host;
 #[path = "desktop_prompts.rs"]
 pub(crate) mod prompts;
 #[path = "desktop_viewport.rs"]
@@ -57,6 +57,16 @@ mod driver;
 mod fields;
 #[path = "desktop_layout_picker.rs"]
 mod layout_picker;
+#[path = "desktop_themes.rs"]
+mod themes;
+#[cfg(not(target_os = "android"))]
+#[path = "desktop_updates.rs"]
+mod updates;
+#[cfg(not(target_os = "android"))]
+#[path = "desktop_processors.rs"]
+pub(crate) mod processors;
+#[path = "desktop_window_actions.rs"]
+mod window_actions;
 #[path = "desktop_layout_catalog.rs"]
 mod layout_catalog;
 #[path = "desktop_widgets.rs"]
@@ -516,6 +526,13 @@ struct App {
     store: Store,
     engine: Engine,
     support: crate::platform::diagnostics::Log,
+    support_summary: Option<String>,
+    theme: themes::Choice,
+    actions: window_actions::WindowActions,
+    #[cfg(not(target_os = "android"))]
+    updates: updates::Updates,
+    #[cfg(not(target_os = "android"))]
+    processors: processors::Processors,
     midi: Option<MidiSettings>,
     keep: [bool; 3],
     #[cfg(not(target_os = "android"))]
@@ -667,9 +684,10 @@ fn configure_context(ctx: &egui::Context) {
     visuals.window_fill = PANEL;
     visuals.widgets.inactive.bg_fill = PANEL;
     visuals.widgets.inactive.weak_bg_fill = PANEL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.selection.bg_fill = Color32::from_rgb(32, 75, 120);
     ctx.set_visuals(visuals);
+    themes::install(ctx);
     locale::install(ctx);
     fonts::initialize(ctx);
     locale::prime(ctx);
@@ -754,6 +772,13 @@ fn workspace(store:Store,source:Source,active:String,names:Vec<String>,isolated:
         #[cfg(not(target_os = "android"))]
         retry_filter_at: None,
         preview_cache: Default::default(),
+        support_summary: None,
+        theme: themes::Choice::read(&global),
+        actions: window_actions::WindowActions::read(&global),
+        #[cfg(not(target_os = "android"))]
+        updates: updates::Updates::read(&global, isolated),
+        #[cfg(not(target_os = "android"))]
+        processors: processors::Processors::read(&global, isolated),
         support: crate::platform::diagnostics::Log::new(&store.root,
             global.get("Main","DiagnosticLogging")==Some("1"), engine.evidence.clone())?,
         automatic,
@@ -2131,8 +2156,12 @@ impl App {
 
     fn update_frame(&mut self, context: &egui::Context) {
         if locale::faces::apply(context, self.language, &mut self.font_language) {
+            // Sizes of the cached pages belong to the previous texts.
             self.pages.clear();
         }
+        self.apply_theme(context);
+        #[cfg(not(target_os = "android"))]
+        self.poll_updates(context);
         fonts::begin_frame(context);
         #[cfg(not(target_os = "android"))]
         self.placement.observe(context);
@@ -2278,7 +2307,7 @@ fn paint_pause(ui: &egui::Ui, card: Rect, now: u32, phase: Phase) -> bool {
         painter.rect_filled(panel.expand(spread as f32), 8 + spread, accent.gamma_multiply(alpha));
     }
     painter.rect_filled(panel, 8., Color32::from_rgb(40, 33, 24));
-    painter.rect_stroke(panel, 8., Stroke::new(1., accent), egui::StrokeKind::Inside);
+    painter.rect_stroke(panel, 8., Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
     let button = pause_button(card);
     let left = card.left() + 20.;
     let right = button.left() - 12.;
@@ -2310,10 +2339,12 @@ impl Snapshot {
 impl App {
     fn draw_body(&mut self, ui: &mut egui::Ui) {
         if !self.live.pause_visible() && (self.live.depths.is_none() || self.live.banner_notice().is_some() || self.live.advisory != 0) {
-            use halljoy_mapping::support_advisory::{DISMISS_DELAY_SECS, dismissible};
+            use halljoy_mapping::{support_advisory::dismissible, support_banner_layout::close_state};
             let dismissible = dismissible(self.live.advisory, self.live.depths.is_some(), self.live.banner_notice().is_some());
             if !self.dismissed_banner || !dismissible {
-                let ready = self.banner_started.elapsed().as_secs() >= DISMISS_DELAY_SECS;
+                let (ready, wait) = close_state(self.banner_started.elapsed(), dismissible);
+                // Show the close button on time even in an idle window.
+                if let Some(wait) = wait { ui.ctx().request_repaint_after(wait); }
                 let (close, log_action) = Self::support_banner(
                     ui, &self.live, dismissible, ready);
                 if close { self.dismissed_banner = true; }
@@ -2455,6 +2486,7 @@ impl App {
             self.cancel_pointer(context);
         }
         if !blocked { self.shortcuts(context, accepts_text); }
+        self.window_actions(context, blocked || accepts_text);
         self.show_notification(context);
         self.typing.clear();
         // Keep gameplay keys from activating the last focused UI control.
@@ -3046,6 +3078,7 @@ fn paint_remap_texture_at(painter: &egui::Painter, rect: Rect, glyph: GamepadTex
                 let bounds = ui_scene::Rect::new(0, 0, size[0] as i32, size[1] as i32);
                 let mut plan = PaintPlan::default();
                 halljoy_page_checkbox_plan_v1(&bounds, &Theme::default(), dpi, checked, enabled, &mut plan);
+                themes::check_mark(&mut plan);
                 plan.rasterize(bounds)
             }
             GamepadTexture::CurveReset { dpi, mouse, hot, pressed, enabled } => {

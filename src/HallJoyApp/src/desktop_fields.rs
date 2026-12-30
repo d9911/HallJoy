@@ -289,6 +289,9 @@ pub(super) fn integer(
     }
 }
 
+/// Cached slider image, the geometry it was drawn for and its handle.
+pub(super) type Track = ([i32; 5], images::Image, [f32; 3]);
+
 /// All slider handles use the DKS release handle's timing and proportions.
 /// Only the lightweight circle shapes change while the pointer is stationary.
 pub(super) fn slider_handle(ui: &Ui, id: Id, at: Pos2, radius: f32, ink: Color32, hot: bool) {
@@ -308,7 +311,6 @@ pub(super) fn paint_track(ui: &Ui, response: &egui::Response, bounds: ui_scene::
     let rect = response.rect;
     if !ui.is_rect_visible(rect) || bounds.width() < 1 { return; }
     let id = response.id.with("rail");
-    type Track = ([i32; 5], images::Image, [f32; 3]);
     let key = [bounds.right, bounds.bottom, lo, hi, ticks];
     let cached = ui
         .data(|d| d.get_temp::<Track>(id))

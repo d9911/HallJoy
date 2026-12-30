@@ -1,8 +1,9 @@
 [CmdletBinding()]
-param([string]$PythonPath, [switch]$CheckOnly, [switch]$TestCandidateOnly)
+param([string]$PythonPath, [switch]$CheckOnly, [switch]$TestCandidateOnly, [switch]$NoPackages)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$buildStarted = Get-Date
 
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'build_environment.ps1')
@@ -286,7 +287,8 @@ if ($madBackendText -notmatch 'Mad68ProR_PrepareProtocolRouting' -or
 if ($hexProtocolText -notmatch 'kTravelBuffer = 0x1C' -or
     $hexProtocolText -notmatch 'kTravelInfo = 0x24' -or
     $hexProtocolText -notmatch 'kCalibrationFinish = 0x19' -or
-    $hexBackendText -notmatch 'ProbeCandidate' -or
+    $hexBackendText -notmatch 'CheckCandidate' -or
+    $hexBackendText -notmatch 'ProveProtocol' -or
     $hexBackendText -notmatch 'BuildTravelInfoPayload' -or
     $hexBackendText -notmatch 'BuildTravelBufferPayload\(0, 4\)' -or
     $hexBackendText -notmatch 'NativeAnalogRouting_Claim' -or
@@ -396,7 +398,7 @@ if ($backendText -notmatch 'void Backend_GetAnalogTelemetry' -or
     $keyboardSubpagesText -notmatch 'nativeProtocolCount') {
     throw 'UI telemetry preflight failed: Configuration/Gamepad Tester routes do not cover MAD68, Hex80, Addressed, Spark, Sayo and UAP/Wooting.'
 }
-if ($appText -notmatch 'RegisterRawInputDevices\(rid, 2' -or
+if ($appText -notmatch 'RegisterRawInputDevices\(devices, _countof\(devices\)' -or
     $keyboardSubpagesText -notmatch 'Backend_GetAnalogTelemetry' -or
     (Get-Content -LiteralPath (Join-Path $hallJoyRoot 'HallJoy\keyboard_render.cpp') -Raw) -notmatch 'DrawDigitalIndicatorAA') {
     throw 'UI regression guard failed: Raw Input keyboard preview indicators or telemetry rendering were removed.'
@@ -485,9 +487,67 @@ Copy-Item -LiteralPath $thirdPartyNoticesPath -Destination $releaseDir -Force
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $releaseDir -Force
 $releaseHash = Get-FileHash -LiteralPath (Join-Path $releaseDir 'HallJoy.exe') -Algorithm SHA256
 "$($releaseHash.Hash)  HallJoy.exe" | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Encoding ASCII
+
+# The setup program from the same EXE. An outdated one must not stay in build/,
+# and a missing NSIS must not fail a finished build.
+$setup = Join-Path $root 'build\HallJoy-setup.exe'
+if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup }
+try {
+    $package = Join-Path $root ('build\packages\windows-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    & (Join-Path $PSScriptRoot 'build_windows_installer.ps1') -PythonPath $buildEnvironment.PythonPath -OutputDirectory $package
+    Copy-Item -Path (Join-Path $package '*-Windows-x64-setup.exe') -Destination $setup
+    Write-Host "Setup program: $setup" -ForegroundColor Green
+} catch {
+    Write-Warning "HallJoy.exe is ready, but the setup program was not created: $($_.Exception.Message)"
+}
+
+# An unchanged program keeps its file. It still belongs to this build.
+(Get-Item -LiteralPath (Join-Path $root 'build\HallJoy.exe')).LastWriteTime = Get-Date
+
+# The same EXE with the marker that keeps settings and profiles beside it.
+$portable = Join-Path $root 'build\HallJoy-portable.zip'
+if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable }
+$portableStage = Join-Path $root ('build\obj\portable-' + [guid]::NewGuid().ToString('N'))
+try {
+    $portableFolder = Join-Path $portableStage 'HallJoy'
+    $null = New-Item -ItemType Directory -Path $portableFolder -Force
+    Copy-Item -LiteralPath $releaseExe, $thirdPartyNoticesPath, (Join-Path $root 'LICENSE') -Destination $portableFolder
+    [IO.File]::WriteAllBytes((Join-Path $portableFolder 'HallJoy.portable'), [byte[]]@())
+    Compress-Archive -LiteralPath $portableFolder -DestinationPath $portable
+} finally {
+    if (Test-Path -LiteralPath $portableStage) { Remove-Item -LiteralPath $portableStage -Recurse }
+}
+
+# Windows ARM64, Linux and macOS from the same sources, on this computer.
+if (-not $NoPackages) {
+    Write-Host ''
+    Write-Host 'Building for Windows ARM64, Linux and macOS. The first time takes longer.' -ForegroundColor Cyan
+    & $buildEnvironment.PythonPath -B (Join-Path $PSScriptRoot 'build_packages.py')
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'The Windows x64 files are ready, but not every other system was built. See the messages above.' }
+    $armExe = Get-Item -LiteralPath (Join-Path $root 'build\HallJoy-Windows-arm64.exe') -ErrorAction SilentlyContinue
+    if ($armExe -and $armExe.LastWriteTime -ge $buildStarted) {
+        try {
+            $package = Join-Path $root ('build\packages\windows-arm64-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            & (Join-Path $PSScriptRoot 'build_windows_installer.ps1') -PythonPath $buildEnvironment.PythonPath -Architecture arm64 -OutputDirectory $package
+            Copy-Item -Path (Join-Path $package '*-Windows-arm64-setup.exe') -Destination (Join-Path $root 'build\HallJoy-Windows-arm64-setup.exe')
+        } catch {
+            Write-Warning "The setup program for Windows ARM64 was not created: $($_.Exception.Message)"
+        }
+    }
+}
+
 Write-Host ''
 Write-Host 'Build completed:' -ForegroundColor Green
-Write-Host "  $(Join-Path $releaseDir ($targetName + '.exe'))" -ForegroundColor Green
+$buildEpoch = [DateTimeOffset]::new($buildStarted).ToUnixTimeSeconds()
+& $buildEnvironment.PythonPath -B (Join-Path $PSScriptRoot 'release_files.py') --since $buildEpoch
+$incomplete = $LASTEXITCODE -ne 0
+$problems = Join-Path $root 'build\test-logs\build-packages-problems.txt'
+if ($incomplete -and -not $NoPackages) {
+    Write-Host ''
+    Write-Host 'Some files above are old. The reason:' -ForegroundColor Yellow
+    if (Test-Path -LiteralPath $problems) { Get-Content -LiteralPath $problems -Encoding UTF8 | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow } }
+    else { Write-Host '  See the messages before this table.' -ForegroundColor Yellow }
+}
 Write-Host "  SHA256 $($releaseHash.Hash)" -ForegroundColor Green
 Write-Host 'Final production profile: continuous telemetry is disabled; crash-only reporting is retained.' -ForegroundColor Green
 exit 0

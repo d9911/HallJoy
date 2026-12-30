@@ -1,6 +1,31 @@
 //! Pointer-transparent preview of a concrete layout. Only the normal picker
 //! click can change the active keyboard, overlay scene or editor document.
 use super::*;
+use crate::layouts::checks;
+
+/// Labels listed for one kind of difference before the list is cut.
+const LISTED_KEYS: usize = 8;
+
+fn names<'a>(keys: impl Iterator<Item = &'a Key>) -> Option<String> {
+    let labels: Vec<_> = keys.map(|key| key.label.replace('\n', " ")).collect();
+    let mut text = labels.iter().take(LISTED_KEYS).map(String::as_str).collect::<Vec<_>>().join("  ");
+    if labels.len() > LISTED_KEYS {
+        text.push_str(&format!("  +{}", labels.len() - LISTED_KEYS));
+    }
+    (!labels.is_empty()).then_some(text)
+}
+
+/// The number of keys and what changes against the layout in use.
+fn differences(layout: &Layout, active: &Layout) -> String {
+    let mut text = tr("Keys: {0}").replace("{0}", &layout.keys.len().to_string());
+    for (label, keys, other) in [("Added: {0}", layout, active), ("Missing: {0}", active, layout)] {
+        if let Some(labels) = names(checks::only_in(&keys.keys, &other.keys)) {
+            text.push_str(" · ");
+            text.push_str(&tr(label).replace("{0}", &labels));
+        }
+    }
+    text
+}
 
 pub(in crate::desktop) fn list_height(ui: &egui::Ui, available: f32) -> f32 {
     // Leave room above or below a wide popup, even in a short viewport.
@@ -38,6 +63,10 @@ fn extent(layout: &Layout) -> Rect {
 }
 
 pub(in crate::desktop) fn show(ui: &egui::Ui, layout: Option<&Layout>) {
+    compare(ui, layout, None);
+}
+
+pub(in crate::desktop) fn compare(ui: &egui::Ui, layout: Option<&Layout>, active: Option<&Layout>) {
     let Some(layout) = layout else { return };
     let ctx = ui.ctx();
     let Some(card) = placement(ctx.content_rect(), ui.min_rect()) else { return };
@@ -72,6 +101,11 @@ pub(in crate::desktop) fn show(ui: &egui::Ui, layout: Option<&Layout>) {
         let title = Rect::from_min_size(body.min, Vec2::new(body.width(), 18.));
         paint_caption(&painter, title, &layout.label, 13., widgets::TEXT, FIT_CAPTION);
         body.min.y += 25.;
+        if let Some(active) = active {
+            let line = Rect::from_min_max(pos(body.left(), body.bottom() - 16.), body.max);
+            paint_caption(&painter, line, &differences(layout, active), 12., widgets::MUTED, FIT_CAPTION);
+            body.max.y -= 21.;
+        }
     }
     let zoom = (body.width() / bounds.width()).min(body.height() / bounds.height())
         .min(1.5) * (0.975 + 0.025 * ease);

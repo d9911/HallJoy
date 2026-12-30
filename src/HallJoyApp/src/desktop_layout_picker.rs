@@ -29,7 +29,21 @@ fn search_key(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '‐' | '‑'))
         .flat_map(char::to_lowercase).collect()
 }
+// Printed legends that belong to a region of one physical form.
+const REGIONS: [&str; 2] = ["Nordic", "UK"];
+
 fn split(item: &Layout) -> (&str, &str) {
+    let (name, form) = split_form(item);
+    if !form.is_empty()
+        && let Some((model, region)) = name.rsplit_once(' ')
+        && REGIONS.contains(&region)
+    {
+        return (model, &item.label[model.len() + 1..]);
+    }
+    (name, form)
+}
+
+fn split_form(item: &Layout) -> (&str, &str) {
     if !matches!(item.brand.as_str(), "Custom" | "Other")
         && let Some((name, variant @ ("ANSI" | "ISO" | "JIS" | "ABNT2"))) =
             item.label.rsplit_once(' ')
@@ -137,17 +151,22 @@ impl Picker {
             } else {
                 split(item)
             };
-            let title = if all {
-                label
-            } else {
-                label
-                    .strip_prefix(&item.brand)
-                    .and_then(|tail| tail.strip_prefix(' '))
-                    .unwrap_or(label)
+            let caption = |label: &str| {
+                let short = || label.strip_prefix(&item.brand)?.strip_prefix(' ');
+                if all { label } else { short().unwrap_or(label) }.to_owned()
+            };
+            let title = caption(label);
+            // A shared preset lists several models as "A / B". A regional form
+            // of B joins that row, and otherwise keeps its region in the title.
+            let regional = variant.contains(' ');
+            let model = label.strip_prefix(&item.brand).map_or(label, str::trim_start);
+            let shared = |row: &Model| {
+                let names = row.title.strip_prefix(&row.brand).map_or(&*row.title, str::trim_start);
+                regional && names.split(" / ").any(|name| name == model)
             };
             if !variant.is_empty()
                 && let Some(row) = self.rows.iter_mut().find(|row| {
-                    row.title == title
+                    (row.title == title || shared(row))
                         && row.brand == item.brand
                         && row.variants.iter().all(|&i| {
                             let v = split(&catalog.items[i]).1;
@@ -161,7 +180,7 @@ impl Picker {
             } else {
                 self.rows.push(Model {
                     brand: item.brand.clone(),
-                    title: title.to_owned(),
+                    title: if regional { caption(&item.label) } else { title },
                     variants: vec![index],
                     search: search_key(&item.label),
                 });
@@ -256,7 +275,7 @@ impl Picker {
             }
             let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 28.));
             let center = rect.left_center() + Vec2::new(11., -1.);
-            let stroke = Stroke::new(1.4, widgets::MUTED);
+            let stroke = Stroke::new(1.4_f32, widgets::MUTED);
             ui.painter().circle_stroke(center, 4.5, stroke);
             ui.painter().line_segment([center + Vec2::splat(3.), center + Vec2::splat(7.)], stroke);
             let mut field = rect;
@@ -335,7 +354,7 @@ impl Picker {
                         }
                     }
                 });
-                if change.is_none() { preview::show(ui, hovered); }
+                if change.is_none() { preview::compare(ui, hovered, active.map(|i| &catalog.items[i])); }
             });
             if has_variant && let (Some(i), Some(row)) = (active, model) {
                 let variants = &self.rows[row].variants;
@@ -360,7 +379,7 @@ impl Picker {
                             break;
                         }
                     }
-                    if change.is_none() { preview::show(ui, hovered); }
+                    if change.is_none() { preview::compare(ui, hovered, active.map(|i| &catalog.items[i])); }
                 });
             }
         }
@@ -607,5 +626,26 @@ mod tests {
         assert_eq!(picker.selected.as_deref(), Some("A One ISO"));
         picker.refresh(&catalog, None);
         assert!(picker.rows.is_empty() && picker.browsing.is_empty());
+
+        // A regional form joins the row that lists its model, never another one.
+        for (item, label) in catalog.items.iter_mut().zip([
+            "A T75 HE / T75 HE V2 ANSI", "A T75 HE V2 UK ISO", "A T75 TMR ISO", "A T75 TMR V2 UK ISO",
+        ]) {
+            item.brand = "A".into();
+            item.label = label.into();
+        }
+        catalog.items.truncate(4);
+        for (brand, prefix) in [("A", ""), ("All", "A ")] {
+            picker.browse(&catalog, brand.into());
+            let rows: Vec<_> = picker.rows.iter().map(|r| (r.title.as_str(), r.variants.as_slice())).collect();
+            assert_eq!(rows, [
+                (format!("{prefix}T75 HE / T75 HE V2").as_str(), &[0, 1][..]),
+                (format!("{prefix}T75 TMR").as_str(), &[2]),
+                (format!("{prefix}T75 TMR V2 UK ISO").as_str(), &[3]),
+            ]);
+        }
+        assert_eq!(split(&catalog.items[1]).1, "UK ISO");
+        assert_eq!(search_key("T75HE V2"), search_key("t75-he_v2"));
+        assert_ne!(search_key("Pro+"), search_key("Pro"));
     }
 }

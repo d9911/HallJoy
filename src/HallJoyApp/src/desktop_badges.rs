@@ -61,7 +61,7 @@ impl Links {
             if side < 6. { continue; }
             let ink = Color32::from_rgb(99, 213, 255).gamma_multiply(show * opacity);
             if hot > 0. {
-                for (width, strength) in [(5., 0.16), (1.5, 0.95)] {
+                for (width, strength) in [(5., 0.16), (1.5_f32, 0.95)] {
                     p.circle_stroke(area.center(), side * 0.45,
                         Stroke::new(width, ink.gamma_multiply(hot * strength)));
                 }
@@ -72,7 +72,7 @@ impl Links {
             let center = area.right_bottom() - Vec2::splat(r);
             let radius = r * (0.65 + show * 0.35 + hot * 0.08);
             p.circle(center, radius, Color32::from_rgb(12, 31, 45).gamma_multiply(show * opacity),
-                Stroke::new(0.9, ink.gamma_multiply(0.75)));
+                Stroke::new(0.9_f32, ink.gamma_multiply(0.75)));
             let stroke = Stroke::new((radius * 0.19).max(0.9), ink);
             let d = Vec2::new(radius * 0.26, -radius * 0.26);
             for end in [center - d, center + d] {

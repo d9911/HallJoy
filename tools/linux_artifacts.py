@@ -71,7 +71,8 @@ def check_current(image):
         path = Path(part.replace("\\ ", " "))
         if not path.is_absolute():
             path = ROOT / path
-        if not path.is_file() or path.stat().st_mtime_ns > stamp:
+        # A build script may watch a folder, so that a new file there is noticed.
+        if not (path.is_file() or path.is_dir()) or path.stat().st_mtime_ns > stamp:
             raise ValueError(f"Rebuild {image.name} for the current inputs ({path.name})")
 
 

@@ -11,7 +11,7 @@ HallJoy's [recorded investigation](current/GAMAKAY_2026-10-23.md) distinguishes:
 | Board | Recorded variant | Existing HallJoy status and layout |
 | --- | --- | --- |
 | 3167 | US / ANSI | Supported over USB; built-in `GamaKay TK75 HE + TK75 HE V2 ANSI` geometry. |
-| 3138 | UK / ISO | Experimental over USB with automatic `GamaKay TK75 HE V2 UK ISO` selection. |
+| 3138 | UK / ISO | Experimental over USB; implemented analog route. The built-in `GamaKay TK75 HE V2 UK ISO` layout is selected automatically. |
 
 Use **Open log** to check the board identity when it is present in the log; the
 RongYuan connection record identifies the board as 3138 or 3167.
@@ -23,7 +23,7 @@ UK preset, use a matching custom layout or a build containing the UK preset.
 1. Connect the keyboard by USB and close connected keyboard web-configurator tabs.
    This guide does not establish Bluetooth or 2.4 GHz support.
 2. Run one intended HallJoy copy. A source build and the personal portable copy
-   can be different versions; [Start.cmd uses `.local/portable`](PORTABLE.md),
+   can be different versions; [command/StartPortable.cmd uses `.local/portable`](PORTABLE.md),
    while an ordinary source build produces `build/bin/Release/x64/HallJoy.exe`.
 3. Confirm HallJoy detects the keyboard. If the virtual controller driver is
    missing, use HallJoy's included **Install ViGEmBus 1.22.0** action, as described

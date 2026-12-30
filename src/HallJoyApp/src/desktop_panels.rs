@@ -56,6 +56,29 @@ impl App {
         }
     }
 
+    // Show the exact text first. The clipboard changes only after Copy.
+    fn support_summary(&mut self, ui: &mut egui::Ui) {
+        if ui.halljoy_button(tr("Copy summary")).clicked() {
+            use crate::platform::diagnostics::Status;
+            let status = Status::from_live(&self.live, pad_count(&self.document), self.overlay.running());
+            self.support_summary = Some(status.summary());
+        }
+        let Some(text) = &self.support_summary else { return };
+        let mut close = false;
+        let prompt = egui::Modal::new(egui::Id::new("support-summary")).show(ui.ctx(), |ui| {
+            widgets::label(ui, text);
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::fixed_button(ui, "Copy", 120., 28.) {
+                    if !links::copy(ui.ctx(), text) { links::feedback(ui.ctx(), tr("Copy failed")); }
+                    close = true;
+                }
+                close |= widgets::fixed_button(ui, "Cancel", 120., 28.);
+            });
+        });
+        if close || prompt.should_close() { self.support_summary = None; }
+    }
+
     fn set_global_flag(&mut self, section: &str, key: &str, value: bool) -> io::Result<()> {
         self.edit_preferences(|global| global.set(section, key, u8::from(value)))
     }
@@ -256,7 +279,7 @@ impl App {
                 body,
                 8,
                 fill,
-                Stroke::new(1.0, outline),
+                Stroke::new(1.0_f32, outline),
                 egui::StrokeKind::Inside,
             );
             let accent = Rect::from_min_max(
@@ -267,22 +290,25 @@ impl App {
             painter.galley(place(plan.title).min, title_glyphs, title_color);
             painter.galley(place(plan.body).min, body_glyphs, body_color);
             if plan.qr.width() > 0 {
-                painter.rect_filled(place(plan.qr), 5, paper);
+                // Scanners need the original dark modules on a light field.
+                let keep = |shape| { painter.add(themes::original(shape)); };
+                keep(egui::Shape::rect_filled(place(plan.qr), 5, paper));
                 for cell in qr_cells(plan.qr) {
-                    painter.rect_filled(place(cell), 0.0, ink);
+                    keep(egui::Shape::rect_filled(place(cell), 0.0, ink));
                 }
             }
-            for (bounds, caption, action) in [
-                (plan.join, join, LogAction::Poll),
-                (plan.copy, copy, LogAction::Poll),
-                (plan.log, log, LogAction::Open),
-                (save_rect, save, LogAction::SaveAs),
+            // Translations may give two buttons the same caption.
+            for (bounds, caption, key) in [
+                (plan.join, join, "Join Discord"),
+                (plan.copy, copy, "Copy link"),
+                (plan.log, log, "Open log"),
+                (save_rect, save, "Save log as..."),
             ] {
                 if bounds.width() <= 0 {
                     continue;
                 }
                 let rect = place(bounds);
-                let response = ui.interact(rect, ui.id().with(caption), Sense::click());
+                let response = ui.interact(rect, ui.id().with(key), Sense::click());
                 response
                     .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, caption));
                 paint_remap_texture(
@@ -296,12 +322,11 @@ impl App {
                 );
                 paint_caption(&painter, rect, caption, 16.0, body_color, CENTER_CAPTION);
                 if response.clicked() {
-                    if action != LogAction::Poll {
-                        log_action = action;
-                    } else if caption == join {
-                        links::invite(ui.ctx());
-                    } else {
-                        links::copy_invite(ui.ctx());
+                    match key {
+                        "Join Discord" => links::invite(ui.ctx()),
+                        "Copy link" => links::copy_invite(ui.ctx()),
+                        "Open log" => log_action = LogAction::Open,
+                        _ => log_action = LogAction::SaveAs,
                     }
                 }
             }
@@ -310,10 +335,11 @@ impl App {
             }
             let close = place(plan.close);
             let hit = ui.interact(close, ui.id().with("dismiss-support"), Sense::click());
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr("Close")));
             if hit.hovered() { painter.rect_filled(close, 4., Color32::from_white_alpha(22)); }
             for sign in [-1., 1.] {
                 let d = Vec2::new(5., sign * 5.);
-                painter.line_segment([close.center()-d, close.center()+d], Stroke::new(1.6, body_color));
+                painter.line_segment([close.center()-d, close.center()+d], Stroke::new(1.6_f32, body_color));
             }
             (hit.on_hover_text(tr("Close")).clicked(), log_action)
         };
@@ -480,7 +506,7 @@ impl App {
                 card,
                 10,
                 tint(26.0, 0.10),
-                Stroke::new(1.0, tint(70.0, 0.36)),
+                Stroke::new(1.0_f32, tint(70.0, 0.36)),
                 egui::StrokeKind::Inside,
             );
             let title = place(layout.rect(Item::PadTitle, index));
@@ -491,7 +517,7 @@ impl App {
                 power,
                 5,
                 tint(26.0, 0.09),
-                Stroke::new(1.0, tint(70.0, 0.0)),
+                Stroke::new(1.0_f32, tint(70.0, 0.0)),
                 egui::StrokeKind::Inside,
             );
             paint_remap_power(&painter, power, dpi);
@@ -867,7 +893,7 @@ impl App {
             }
             let glow = ui.ctx().animate_bool_with_time(block.id.with("focus"), false, 1.);
             if glow > 0. {
-                ui.painter().rect_stroke(block.rect.expand(3.),4.,Stroke::new(1.5,ACCENT.gamma_multiply(glow)),egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(block.rect.expand(3.),4.,Stroke::new(1.5_f32,ACCENT.gamma_multiply(glow)),egui::StrokeKind::Outside);
             }
         }
         if self.live.spark_active {
@@ -972,7 +998,7 @@ impl App {
                         bounds,
                         4.0,
                         PANEL,
-                        Stroke::new(1.0, border),
+                        Stroke::new(1.0_f32, border),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1269,6 +1295,7 @@ impl App {
             "No matching layout found. Choose a layout manually."
         };
 
+        self.theme_control(ui);
         let page = SettingsPage::new(ui);
         let width = |key| page.measure(ui, tr(key));
         let hint = tr(
@@ -1361,7 +1388,7 @@ impl App {
             let rect = page.at(plan.pause);
             let accent = Color32::from_rgb(222, 104, 114);
             ui.painter().rect(rect, 4., Color32::from_rgb(67, 35, 39),
-                Stroke::new(1., accent), egui::StrokeKind::Inside);
+                Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
             paint_caption(ui.painter(), rect, tr(pause), 14.,
                 Color32::from_rgb(245, 180, 186), CENTER_CAPTION);
             paint_caption(ui.painter(), page.at(plan.state), tr(state), 14., accent, LEFT_CAPTION);
@@ -1381,7 +1408,7 @@ impl App {
                 painter.rect_filled(rect.expand(spread as f32), 4 + spread, accent.gamma_multiply(alpha / 255.));
             }
             painter.rect_filled(rect, 4., fill);
-            painter.rect_stroke(rect, 4., Stroke::new(1., accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, 4., Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
             paint_caption(painter, rect, tr(pause), 14., Color32::from_rgb(250, 219, 166), CENTER_CAPTION);
             paint_caption(painter, page.at(plan.state), tr(state), 14., accent, LEFT_CAPTION);
             if response.clicked() { self.engine.set_paused(false); }
@@ -1462,6 +1489,13 @@ impl App {
         locale::help(ui, button, "Help.Reset");
         self.reset_button(ui, button);
         ui.add_space(plan.height as f32 / page.pixels);
+        #[cfg(not(target_os = "android"))]
+        self.processors_control(ui);
+        #[cfg(not(target_os = "android"))]
+        self.updates_control(ui);
+        self.window_actions_control(ui);
+        self.support_summary(ui);
+        ui.add_space(8.);
         // Keep host-specific import and output controls outside the shared rows.
         ui.horizontal_wrapped(|ui| {
             Self::field(

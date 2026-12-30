@@ -1,17 +1,24 @@
+# Portable HallJoy
+
+`HallJoy.exe` runs without installation, but keeps settings in `%LOCALAPPDATA%\HallJoy`.
+`HallJoy-portable.zip` holds the same program with an empty file named `HallJoy.portable`.
+With this file beside the EXE, settings, profiles and layouts stay in that folder,
+so you can carry it on a USB drive. ViGEmBus still has to be installed on each computer.
+
 # Personal portable copy inside a checkout
 
-The optional `Start.cmd` / `Update.cmd` helpers keep a personal runnable copy in
+The optional `command/StartPortable.cmd` / `command/UpdatePortable.cmd` helpers keep a personal runnable copy in
 `.local/portable/`. This directory is ignored by Git. Source files and public
 documentation can be committed without committing keyboard settings or logs.
 The normal standalone EXE and Windows installer remain available.
 
 ## First run and updates
 
-From the repository root, run `Update.cmd` to download the latest stable official
+From the repository root, run `command/UpdatePortable.cmd` to download the latest stable official
 HallJoy EXE. The helper accepts only the upstream GitHub release URL and verifies
 the asset's published SHA-256 before installing it. Without a digest it fails.
 It creates the `HallJoy.portable` marker so HallJoy stores data beside that EXE.
-Run `Start.cmd` to launch this copy with an explicit working directory.
+Run `command/StartPortable.cmd` to launch this copy with an explicit working directory.
 
 PowerShell 5.1+ is sufficient for these helpers. Check without downloading or
 replacing the executable:
@@ -29,8 +36,10 @@ close HallJoy, back up the current EXE, then copy the selected old EXE and its
 release.json (if present) back into `.local/portable/`. Keep your data backup too:
 an application downgrade does not reverse settings-format changes.
 
-`Update.cmd` downloads a released application; it does not run `git pull`, build
+`command/UpdatePortable.cmd` downloads a released application; it does not run `git pull`, build
 the source checkout or update a copy installed through the Windows installer.
+`command/Update.cmd` updates the source instead: it merges the author's current
+`main` into your branch and leaves the branch unchanged if files conflict.
 It never installs a driver or changes keyboard firmware. The launcher and updater
 do not modify the permanent PowerShell execution policy.
 
@@ -44,7 +53,7 @@ existing portable folder into `.local/portable/`:
 - `GlobalProfiles/`, `Layouts/`, and `CurvePresets/`.
 
 Keep or create an empty `.local/portable/HallJoy.portable` marker. Use a matching
-or newer HallJoy EXE, then launch through `Start.cmd`. Do not copy logs, crash
+or newer HallJoy EXE, then launch through `command/StartPortable.cmd`. Do not copy logs, crash
 dumps or temporary `*.halljoy-new-*` files as configuration. The Default profile
 can be stored in settings.ini even if the three data folders are empty.
 
