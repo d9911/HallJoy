@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -17,6 +18,24 @@
 #include "profile_ini.h"
 #include "profile_runtime_gate.h"
 #include "stability_trace.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_profile_storage.h"
+#include "ui_language.h"
+
+extern "C" unsigned halljoy_startup_language_v1(const wchar_t (&tag)[LOCALE_NAME_MAX_LENGTH]);
+
+static bool SelectFirstLanguage(const std::wstring& path) {
+    wchar_t saved[32]{};
+    if (!path.empty() && GetPrivateProfileStringW(L"Window", L"Language", L"", saved,
+            static_cast<DWORD>(std::size(saved)), path.c_str())) return false;
+    wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+    static_assert(LOCALE_NAME_MAX_LENGTH == 85);
+    const auto language = GetUserDefaultUILanguage();
+    if (language) LCIDToLocaleName(MAKELCID(language, SORT_DEFAULT), locale, LOCALE_NAME_MAX_LENGTH, 0);
+    using namespace halljoy::ui_language;
+    return Set(static_cast<Language>(halljoy_startup_language_v1(locale)));
+}
+#endif
 
 namespace fs = std::filesystem;
 
@@ -97,10 +116,11 @@ namespace
     }
 }
 
-bool GlobalProfiles_SaveActiveToSettingsIni(const wchar_t* settingsIniPath)
+static bool PersistActiveProfile(const wchar_t* settingsIniPath, const std::wstring& name)
 {
     if (!settingsIniPath || !*settingsIniPath) return false;
-    ActiveProfileSaveContext context{ settingsIniPath, g_activeProfile.c_str() };
+    SettingsIni_WaitForAutosave();
+    ActiveProfileSaveContext context{ settingsIniPath, name.c_str() };
     const auto result = IniUtil_SaveAtomic(
         settingsIniPath,
         ActiveProfileTransactionWrite,
@@ -112,6 +132,11 @@ bool GlobalProfiles_SaveActiveToSettingsIni(const wchar_t* settingsIniPath)
         return false;
     }
     return true;
+}
+
+bool GlobalProfiles_SaveActiveToSettingsIni(const wchar_t* settingsIniPath)
+{
+    return PersistActiveProfile(settingsIniPath, g_activeProfile);
 }
 
 const std::wstring& GlobalProfiles_GetActiveName()
@@ -267,12 +292,50 @@ bool GlobalProfiles_Load(const std::wstring& name) {
     halljoy::profile_runtime::CommitLease commit;
     if (!commit) return false;
     apply();
+    halljoy::profile_runtime::Changed();
     return true;
 }
 bool GlobalProfiles_Switch(const std::wstring& name) {
-    const auto next = GlobalProfiles_SanitizeName(name);
+    auto next = GlobalProfiles_SanitizeName(name);
     if (next.empty()) return false;
     if (FileNamePolicy_Equivalent(next, g_activeProfile)) return true;
+#if defined(HALLJOY_RUST_MAPPING)
+    using namespace halljoy::profile_storage;
+    struct SwitchContext {
+        std::wstring& otherProfile;
+        std::function<void()> apply;
+    } context{next, {}};
+    const auto step = [](void* rawContext, std::uint32_t stage) noexcept -> std::uint32_t {
+        auto& request = *static_cast<SwitchContext*>(rawContext);
+        try {
+            switch (static_cast<SwitchStep>(stage)) {
+            case SwitchStep::Prepare:
+                return GlobalProfiles_Prepare(request.otherProfile, request.apply);
+            case SwitchStep::SavePrevious:
+                return GlobalProfiles_Save(g_activeProfile);
+            case SwitchStep::SaveSelection:
+                if (!PersistActiveProfile(AppPaths_SettingsIni().c_str(), request.otherProfile))
+                    return false;
+                g_activeProfile.swap(request.otherProfile);
+                return true;
+            case SwitchStep::Apply: {
+                halljoy::profile_runtime::CommitLease commit;
+                if (!commit) return false;
+                request.apply();
+                halljoy::profile_runtime::Changed();
+                return true;
+            }
+            case SwitchStep::RestoreSelection:
+                g_activeProfile.swap(request.otherProfile);
+                return GlobalProfiles_SaveActiveToSettingsIni(AppPaths_SettingsIni().c_str());
+            }
+        } catch (...) {
+            return false;
+        }
+        return false;
+    };
+    if (!halljoy_profile_switch_v1(&context, step)) return false;
+#else
     std::function<void()> apply;
     if (!GlobalProfiles_Prepare(next, apply)) return false;
     const auto previous = g_activeProfile;
@@ -292,6 +355,7 @@ bool GlobalProfiles_Switch(const std::wstring& name) {
         GlobalProfiles_SaveActiveToSettingsIni(AppPaths_SettingsIni().c_str());
         return false;
     }
+#endif
     g_dirty = false;
     return true;
 }
@@ -397,8 +461,20 @@ ProfileStartupResult GlobalProfiles_InitializeStartup() {
         halljoy::perf::Mark("profiles.prepared");
         if (prepared && SettingsIni_Load(settings.c_str())) {
             halljoy::perf::Mark("profiles.settings_loaded");
-            halljoy::profile_runtime::CommitLease commit;
-            if (commit) { apply(); halljoy::perf::Mark("profiles.applied"); return result; }
+            const bool applied = [&] {
+                halljoy::profile_runtime::CommitLease commit;
+                if (!commit) return false;
+                apply();
+                return true;
+            }();
+            if (applied) {
+                halljoy::perf::Mark("profiles.applied");
+#if defined(HALLJOY_RUST_MAPPING)
+                if (SelectFirstLanguage(settings) && !SettingsIni_SaveWindow(settings.c_str()))
+                    StabilityTrace_WriteCritical(L"WARN", L"settings", L"language.initial_save_failed");
+#endif
+                return result;
+            }
         }
     }
 
@@ -415,6 +491,33 @@ ProfileStartupResult GlobalProfiles_InitializeStartup() {
     BindingsSnapshot bindings{};
     const std::wstring candidates[] = { settings, settings + L".pre-bundle.bak", settings + L".bak" };
     bool complete = false;
+#if defined(HALLJOY_RUST_MAPPING)
+    using namespace halljoy::profile_storage;
+    struct RecoveryContext {
+        const std::wstring* candidates;
+        BindingsSnapshot& bindings;
+        std::exception_ptr error;
+    } context{candidates, bindings, {}};
+    const auto probe = [](void* rawContext, std::uint32_t kind, std::uint32_t index) noexcept -> std::uint32_t {
+        auto& recovery = *static_cast<RecoveryContext*>(rawContext);
+        if (recovery.error) return false;
+        try {
+            const auto& candidate = recovery.candidates[index];
+            if (static_cast<RecoveryProbe>(kind) == RecoveryProbe::Settings)
+                return SettingsIni_CanLoad(candidate.c_str());
+            if (PrepareStartupBindings(candidate, recovery.bindings)) return true;
+            recovery.bindings = {};
+        } catch (...) {
+            recovery.error = std::current_exception();
+        }
+        return false;
+    };
+    std::uint32_t pair = 0;
+    const auto selected = halljoy_profile_recover_v1(static_cast<std::uint32_t>(std::size(candidates)), &context, probe, &pair);
+    if (context.error) std::rethrow_exception(context.error);
+    if (selected < std::size(candidates)) source = candidates[selected];
+    complete = pair != 0;
+#else
     for (const auto& candidate : candidates) {
         if (SettingsIni_CanLoad(candidate.c_str()) && PrepareStartupBindings(candidate, bindings)) {
             source = candidate;
@@ -431,7 +534,11 @@ ProfileStartupResult GlobalProfiles_InitializeStartup() {
         const auto& bindingSource = source.empty() ? settings : source;
         if (!PrepareStartupBindings(bindingSource, bindings)) bindings = {};
     }
+#endif
     if (!source.empty()) SettingsIni_Load(source.c_str());
+#if defined(HALLJOY_RUST_MAPPING)
+    SelectFirstLanguage(source);
+#endif
     Bindings_Apply(bindings);
     GlobalProfiles_SetActiveName(L"Default");
     GlobalProfiles_SetDirty(false);

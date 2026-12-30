@@ -1,5 +1,102 @@
 # Support diagnostics contract (schema 2)
 
+## Rust desktop and mobile clients, 2026-12-19
+
+Linux, macOS and Android share the schema 2 report writer in
+HallJoyLinux/src/platform/diagnostics.rs. The application stores HallJoy.log
+in the settings directory. The background worker retains ten whole sweeps
+of 44 route groups and records inventory availability and total count.
+The Linux inventory includes at most 256 individual interfaces from sysfs.
+The groups distinguish transport choices and are independent of Windows
+provider inventory. They include quiet groups. Per-source input.publications
+counts accepted updates, including the age of the last sample. A quiet
+source can show zero current Hz.
+
+Open log, an incident or continuous logging can publish a regular report.
+In a quiet session with MIDI disabled, closing the app creates no report.
+The input relay records no physical key events, key text or pointer motion.
+The log contains no device paths, raw HID payloads or serial numbers.
+
+The shared mapper supplies trace.bindings and trace.pad only for controller
+bindings. Scope is the logical profile after layout assignment. Values in
+permille describe the mapping input and filtered result in the report only.
+The mapper preserves native precision. Onboard frames carry the firmware
+output without a guessed key. The writer marks inverted, custom and summed
+bindings with !, * and ~. The sample queue holds 320 records. It never waits
+on the reader. A final release remains pending until the next sample, UI
+snapshot, explicit log request or shutdown. The worker keeps at most 4000
+lines including the binding tables and charges at most 4 MiB to this history.
+Every retained set starts with its mapping. The report distinguishes queue
+loss from normal history eviction.
+
+Only an enabled MIDI session allocates its evidence queue. A note attack or
+Note On/Off delivery may save a MIDI report even when continuous logging is
+off. The worker coalesces these saves and flushes pending events on shutdown.
+A MIDI-only save cannot publish the controller samples. Input evidence
+contains the mapped key, timing, velocity calculation and up to four initial
+and twelve recent motion points. Output evidence distinguishes a queued
+message from the driver's result. The worker keeps 256 complete events and
+reports contention, overwrites and eviction separately. This trace excludes
+the port name, continuous controllers and unbound keys. The header advertises
+each trace only when the corresponding records have been included.
+
+## MIDI velocity investigation, 2026-11-15
+
+The owner requested capture of occasional soft notes during rapid MIDI playing.
+The scoped `evidence.midi.*` records include only MIDI-bound keys and their
+travel/timing, calculated velocity, active sensitivity settings and MIDI output
+results. A 256-record try-lock ring reports overwrite and contention loss.
+The existing log worker formats records and Open log includes the latest data.
+Revision 2 requests snapshots from captured MIDI note events and saves the final
+MIDI batch at normal exit. This scoped persistence implements the owner's explicit
+MIDI logging request and does not enable continuous logging for other input.
+Enabled MIDI owns the capture. Disabled startup creates no trace allocation or
+polling. Export retains already captured data after MIDI stops. The ordinary
+privacy limits continue for all other inputs.
+[Capture fields and software checks](../current/MIDI_VELOCITY_DIAGNOSTICS_2026-11-15.md).
+
+## AULA HERO84 HE travel diagnostics
+
+The regular support report on Windows and the portable Rust clients includes
+`evidence.hero84.travel` for
+UUID `110000000005`, including sampled positions without a binding. Each record
+contains the session, sample uptime, factory position, decoded ADC count, saved
+released and bottom counts, and the calculated output depth (0–1). An ADC count
+of zero is marked `published=0`; that sample does not update depth. Missing saved
+endpoints are reported as zero. The scanner flag is separate from the ADC count.
+
+The first sample and changes in active, full-travel, zero-ADC or scanner state can
+be recorded immediately. Other changed readings are sampled at most every 32 ms during travel
+or 250 ms at rest per position. A 2,048-entry pending queue feeds the regular
+bounded evidence history at snapshots, including **Open log**. Queue losses are
+reported as `evidence.hero84.trace_loss`. No additional HID requests or full HID
+reports are used. The record contains no typed text, remapped keys, serials or paths.
+
+The Rust clients allocate this queue only on the first accepted HERO84
+scan. The session value matches the HERO route generation. The collector
+holds the most recent 2048 entries and reports contention, queue overwrite
+and history eviction separately. The header indicates sensor data with
+hero84_travel_trace=1. The privacy field discloses sensor positions even
+when no gamepad or MIDI binding exists. A save requested by MIDI alone
+excludes sensor values and the controller history.
+
+## Tester admission evidence — owner decision 2026-11-08
+
+[TESTER_BUILD_CONTRACT](TESTER_BUILD_CONTRACT.md) is mandatory. A known device
+must not stop before analog because unproven metadata expectations differ.
+Witmod revision2 records map_policy action=continue with physical channel count,
+ignored nonphysical assignments and unknown assignment count. Raw assignment
+values, key codes and paths are not logged. Hard refusals name stage/reason:
+identity mismatch, transport failure, unsupported scale or routing collision.
+Missing, conflicting or malformed assignment metadata records map_unavailable
+with action=continue and assigned_aliases=unavailable; only the proven physical
+matrix is used. Malformed metadata envelopes get bounded structural fields,
+without payload dumps. proof_ready and subscribe distinguish successful
+admission from stream start. First valid zero depth is accepted as live protocol
+proof; quiet streams are not failed merely for being zero. Ordinary bounded
+travel/refusal/cleanup evidence remains available with continuous logging off.
+
+
 ## ATTACK SHARK discovery revision 2 — 2026-10-31
 
 Ordinary `evidence.shark.*` records reconstruct allowlisted numeric fields from
@@ -346,6 +443,42 @@ guidance, 5 start generation, 6 restore UI input) and
 only; no keys, input values or paths. See
 `docs/current/STARTUP_PAUSE_FIX_2026-10-05.md`.
 
+## Resume shortcut — 2026-11-29
+
+While pausing or paused, `engine.resume_key` records only the configured
+Resume or shared toggle's main-key outcome: 1 capture, 2 already digitally
+pressed, 3 unmatched, 4 matched, 5 modifier mismatch, 6 action unavailable
+in the current phase, 7 still held in the analog path. Detail is 1 for
+HallJoy foreground and 0 otherwise. Each outcome/foreground pair appears
+at most once per Pause cycle. `engine.resume_shortcut_armed` records whether
+a Resume binding was configured at Pause completion.
+
+`engine.resume_raw_key` and `engine.resume_window_key` record the configured
+key at Windows Raw Input and in the main message pump before the UI filter.
+Value is 1 for down or 2 for up. Detail is the foreground flag. Raw Input
+is observed during Pause only and is never forwarded to the shortcut
+engine. A lower-level hook can consume the keyboard message legitimately,
+so a successful hook match need not appear in the main message pump.
+`engine.resume_hook_release` indicates the hook observed the configured
+key's release. Raw Input registration and hook errors are also recorded.
+
+Each snapshot's `input.config` identifies the focused Resume fallback with
+`resume_probe=3`. The previous observation-only build reports `resume_probe=2`.
+The aggregate `resume_input_mask` has bits for hook keyboard activity (0),
+configured-key hook release (1), raw keyboard activity (2), a Raw Input
+read failure (3), configured-key raw down/up in foreground (4/5), raw
+down/up in background (6/7) and the configured-key window down/up (8/9).
+General activity is only a flag, never an event stream. The log contains
+no key identifiers, modifier values, window titles, or device handles.
+`engine.resume_request` identifies the source (1 shortcut, 2 deferred
+shortcut, 3 preview button, 4 toggle command, 5 retry, 6 focused window
+fallback). Its detail is the
+owner submission status. The ordinary logger also reports failed posting
+and shortcut rejection due to a stale generation (1) or active capture (2).
+`engine.resume_shortcut_ui_state` gives the engine phase when the UI
+receives Resume but cannot submit it immediately. These events never
+request automatic logging.
+
 ## JingTai/IROK admission failure — 2026-10-05
 
 `mg75.admission_failed value=<packed>` (Win32 detail) records why the
@@ -433,3 +566,154 @@ format (owner rule 2026-10-06). See `docs/current/LOGITECH_RAPID_2026-10-05.md`.
   `logitech.generic_model` replaces `logitech.model` for such a session.
 - The UI notice `GenericProtocol` is driven by telemetry `genericProtocol`.
 See `docs/current/GENERIC_PROTOCOL_SUPPORT_2026-10-07.md`.
+
+## Keydous NJ98-CP V4S receiver release trace — 2026-11-09
+
+RF diagnostic revision 6 adds trace.keydous_rf.* to the existing
+bound-key trace for the exact 3151:5038/3793 receiver session. Bound slots
+show received/applied stream zeros, table zero acceptance and supersession,
+late replies discarded by existing command cleanup, and physical/effective
+publication. Four page rows describe send and response timestamps,
+readiness, pending replies, failures and drains. These are scalar values
+for bound channels only. No raw packet, text, path or serial is logged.
+
+The existing log worker collects the records once per tick. Continuous
+append includes these rows immediately in its normal batch, and Open log
+retains them in its bounded 4000-row trace window. The callback never
+forces a file. A production-image fake-radio test exercises multikey
+input, genuine stream and table releases, hold, superseded zero, late
+drain, malformed response and cleanup. The Win32 log test verifies
+append, snapshot retention and disabled logging behavior.
+
+## ARDOR Viper matrix trial — 2026-11-13
+
+The exact GK8163HERGB worker reads raw 0x23 rows for all 82 physical positions;
+stock depth events are unsubscribed and never publish output. Current aggregate
+state is collected before each requested snapshot through the independent
+SupportLog_SetDeviceEvidenceProvider, with no HID I/O or required test duration.
+
+viper_current revision2 identifies raw output, frame/row coverage, changes,
+rejected envelopes, sample/zero-transition/peak/current counts. viper_range
+explicitly says calibrated=0 and model=factory150_observed_max. It records
+convertible channels, reference increases/returns, channels reaching full output,
+aggregate reference/observed extrema and invalid ADC samples. These per-field
+atomic reads are not a transactional snapshot. A reference return is a measured
+ADC relation, not proof of physical release; ordinary noise can create it.
+
+Factory 150 comes from the exact 1.13.06 initializer; observed maxima are provisional
+relative references, not read saved calibration or proof of a released startup.
+For keys already bound to a gamepad, the existing bound-input trace exception
+also includes trace.viper_matrix with raw ADC, scaled reference/lower value,
+published permille and calibrated=0. This lets Open log distinguish a sensor
+reading from range conversion and downstream pad filtering. Unbound keys have
+no per-key trace; no text, path, serial or raw HID packet is included. These
+cached per-field samples are explicitly non-transactional. No manual calibration
+is required. The log cannot establish absolute travel accuracy or rule out a
+different saved calibration from these aggregates alone. Tester behavior and
+physical observations remain required. Continuous logging stays optional.
+
+## Womier M68 HE Pro release comparison — 2026-11-24
+
+For USB board 3719, the native reader correlates the keyboard's Windows
+up event with the latest interrupt sample, accepted feature-table values
+and the published physical depth for gamepad-bound keys. It saves
+`evidence.womier.release` through the existing bounded evidence store.
+A pending row at 120 ms of observed disagreement and its terminal row
+include HID and physical slot, native permille, interrupt raw depth and
+age, counts of post-edge table zero/nonzero replies and the superseded
+count. An interrupt age of -1 denotes no interrupt for that slot. A
+table age is not inferred from the timestamp of the log row. The
+existing `trace.pad` carries the downstream mapped report. A Windows up
+event alone never changes the analog or gamepad output. Unbound keys, raw
+packets, text, device paths and serials are excluded. Logging remains
+opt-in with the usual Open log workflow.
+
+## Windows background input timings, 2026-12-25
+
+The schema 2 report adds aggregate timing rows. No new key, axis or
+per-frame history is retained. The usual report triggers still apply.
+
+* Each input.mixer row belongs to the source whose transport rows follow.
+  Generation numbers are local to a route. max_lock_us covers the wait for
+  the common mixer. max_work_us covers the rest of the accepted callback
+  through mixer unlock, including optional evidence work after pad enqueue.
+  late_frames counts accepted callbacks taking at least 8 ms in total.
+  input.transport max_gap_ms still measures intervals between observed
+  reports. For request/reply sources the interval includes host delays.
+* output.vigem covers all slots of the current isolated bus process. It is
+  omitted if the process is absent or the registration lock is busy. pending
+  and peak_pending count queue entries including control commands. The peak
+  is sampled at the beginning of each UPDATE. max_queue_us measures age at
+  the beginning of the delivery batch. max_delivery_us includes the consumer
+  scan, driver call and scheduling delays in that interval. late_queue and
+  late_delivery count batches at or above late_us. coalesced counts omitted
+  intermediate reports. The counters restart with a new bus process.
+* priority reports the readback of THREAD_PRIORITY_HIGHEST. high_qos means
+  that Windows accepted the explicit execution speed policy. A zero can
+  also mean the observation has no dedicated worker. Neither field measures
+  CPU time. Separate maxima can occur at different times. Never add them
+  together to estimate physical latency or the time a game sampled a stick.
+
+## Windows virtual controller startup, 2026-12-26
+
+`output.permissions vigem_present=1` means the bus interface was enumerated.
+`output.vigem_attach` gives the last completed creation attempt for each
+requested logical pad (1 through 4) in the process, even if its output
+child has exited. This is historical evidence, not a live connected count.
+It includes the last stage reached, success, Windows error (0 if unavailable)
+and Rust error kind. The timestamp is report time. A later retry replaces
+the previous result. No input, target serial, USB path or device name is
+added. The writer takes a nonblocking snapshot.
+
+The stages are ipc, enumerate, open, request, check_version, plug, wait_ready,
+neutral and neutral_after_ready_87. The last stage identifies the compatibility
+probe when WAIT_DEVICE_READY returned 87. Only success=1 shows a completed
+attach, including acceptance of a neutral report. Failed probes preserve the
+original error even if cleanup also fails. The output timing row remains
+specific to the live child.
+
+## Yellow notices and tester scene timing, 2026-12-27
+
+Both review invitations and input/output warnings retain **Open log**
+and offer **Save log as...**. Red and gray notices keep their old actions.
+The two requests share the bounded report generator, current trace flush,
+privacy rules, deadline and stale-reply handling. Save As returns an
+in-memory snapshot to the application. It needs no successful write to the
+usual path, does not redirect future writes and does not change logging.
+Cancellation alone writes no report. Independent background logging, if
+enabled, continues. A desktop save can replace only an explicitly selected
+.log destination after the system picker handles confirmation. Adding a
+suffix or using the manual path fallback always requires a new file.
+Android uses the system document provider and keeps exports separate
+from profile import and activation.
+
+`tester.ui` is an aggregate over visible Gamepad Tester scenes containing
+a changed keyboard-driven gamepad state. Only timestamps already available
+to the mixer are collected. A pause, profile or mouse-only change without a
+sensor timestamp discards pending timing. Intervals use monotonic microseconds.
+`coalesced` counts additional changes covered by the same scene. Maximum
+first and latest ages span sensor acquisition through CPU command generation.
+The 4, 8 and 16 ms counters use the latest change. The two averages split
+that interval at UI capture. No device ID, key code or value is recorded
+by this measurement. No row is emitted until the first such draw. This
+excludes GPU execution, swap, desktop composition and scanout.
+
+## K4 onboard and Linux mouse routing
+
+The bounded `hid.onboard` event records a session generation, result
+(`cancel`, `handoff`, `error` or `restore_error`), stage and last command.
+`last_control_status` belongs to the last HJO1 control transaction. Sparse
+depth transfers have a different format. `commits` counts changed profiles
+after activation and `empty` counts temporary zero-filled report mirrors
+skipped while waiting for confirmation. `elapsed_ms` ends before STOP.
+`restore_ms` and `restored` describe the separate return to keyboard mode.
+Keep the stage and command from before cleanup. Never include a lease token,
+profile bytes, HID payload, serial number or path. Switching to a desktop
+profile that needs the mouse is a normal handoff.
+
+On Linux, `output.permissions` includes `mouse_motion` with values
+`inactive`, `unavailable`, `evdev`, `xinput2` or `evdev+xinput2`.
+It records which input path is available when the report is prepared.
+It does not prove that the mouse moved. `mouse_denied` can still be set
+for button and wheel access when XInput 2 handles motion. The report
+contains no mouse device names, event numbers or raw motion samples.

@@ -24,12 +24,33 @@ struct KeyDef
     // Both zero means rectangular. Otherwise 0 < notchW < w, 0 < notchY < h.
     int notchW = 0;
     int notchY = 0;
+    bool generatedUnassignedLabel = false; // Automatic remap UI only.
 };
 
+#if defined(HALLJOY_RUST_MAPPING)
+extern "C" bool halljoy_layout_shape_v1(int width, int height, int cut, int step);
+struct HallJoyLayoutSlot { int32_t row, x, width; };
+extern "C" bool halljoy_layout_spacing_v1(const HallJoyLayoutSlot* keys, std::size_t count,
+    int32_t gap, int32_t* positions);
+
+inline void KeyboardLayout_DisplayX(const std::vector<KeyDef>& keys, int gap, std::vector<int>& positions)
+{
+    std::vector<HallJoyLayoutSlot> slots;
+    slots.reserve(keys.size());
+    for (const auto& k : keys) slots.push_back({k.row, k.x, k.w});
+    positions.resize(keys.size());
+    if (!halljoy_layout_spacing_v1(slots.data(), slots.size(), gap, positions.data()))
+        for (std::size_t i = 0; i < keys.size(); ++i) positions[i] = keys[i].x;
+}
+#endif
 inline bool KeyboardLayout_ValidShape(const KeyDef& key)
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    return halljoy_layout_shape_v1(key.w, key.h, key.notchW, key.notchY);
+#else
     return (key.notchW == 0 && key.notchY == 0) ||
         (key.notchW > 0 && key.notchW < key.w && key.notchY > 0 && key.notchY < key.h);
+#endif
 }
 
 inline bool KeyboardLayout_Contains(const KeyDef& key, double x, double y)
@@ -53,6 +74,10 @@ inline constexpr unsigned KeyboardLayoutChange_StatusOnly=1;
 std::shared_ptr<const KeyboardLayoutSnapshot> KeyboardLayout_GetSnapshot();
 // Worker-safe immutable view. Selection/catalog mutations remain on the UI thread.
 std::shared_ptr<const KeyboardLayoutSnapshot> KeyboardLayout_GetOverlaySnapshot();
+#if defined(HALLJOY_RUST_MAPPING)
+// Initialize only the in-memory catalog in the isolated overlay test process.
+bool KeyboardLayout_InitOverlayTestPresets();
+#endif
 int KeyboardLayout_GetOverlayPresetIndex(); // -1: follow the main preview
 void KeyboardLayout_SetOverlayPresetIndex(int idx);
 void KeyboardLayout_SetOverlayPresetName(const wchar_t* name);

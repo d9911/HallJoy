@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
+#include "analog_depth_rust.h"
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -93,7 +95,8 @@ std::atomic<bool> g_present{ false }, g_connected{ false };
 std::mutex g_serviceMutex, g_handleMutex, g_signalMutex;
 HANDLE g_thread = nullptr, g_wake = nullptr;
 HANDLE g_activeHandle = INVALID_HANDLE_VALUE;
-std::array<std::atomic<std::uint16_t>, 256> g_milli{};
+halljoy::observation::Source g_observation;
+std::array<std::atomic<float>, 256> g_depth{};
 std::array<std::atomic<std::uint8_t>, 256> g_owned{};
 std::atomic<std::uint32_t> g_inputBytes{ 0 }, g_outputBytes{ 0 };
 std::atomic<std::uint32_t> g_active{ 0 }, g_hz10{ 0 };
@@ -471,8 +474,9 @@ bool EnsureClaim(const Candidate& candidate, Proof* proof)
 
 void Clear()
 {
+    g_observation.Clear();
     bool changed = false;
-    for (auto& value : g_milli)
+    for (auto& value : g_depth)
         if (value.exchange(0, std::memory_order_relaxed)) changed = true;
     for (auto& owned : g_owned) owned.store(0, std::memory_order_relaxed);
     g_active.store(0, std::memory_order_relaxed);
@@ -492,21 +496,22 @@ void Publish(const irok_nd75::LiveEvent& event, const Proof& proof,
         irok_nd75::kColumns + event.column;
     const std::uint8_t hid = proof.map[position];
     if (hid == 0) return;
-    std::uint16_t milli = 0;
-    if (!irok_nd75::TryTravelToMilli(event.travel, &milli))
+    if (event.travel > irok_nd75::kNominalTravelMaximum)
     {
         g_outOfRange.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const auto old = g_milli[hid].exchange(milli, std::memory_order_relaxed);
-    if ((old == 0) != (milli == 0))
+    const auto depth = halljoy_depth_ratio(event.travel, irok_nd75::kNominalTravelMaximum);
+    const auto old = g_depth[hid].exchange(depth, std::memory_order_relaxed);
+    g_observation.PublishDepth(hid,hid,depth,old);
+    if ((old == 0) != (depth == 0))
     {
-        if (milli) g_active.fetch_add(1, std::memory_order_relaxed);
+        if (depth) g_active.fetch_add(1, std::memory_order_relaxed);
         else g_active.fetch_sub(1, std::memory_order_relaxed);
     }
     g_updates.fetch_add(1, std::memory_order_relaxed);
     g_lastMs.store(GetTickCount64(), std::memory_order_relaxed);
-    if (old != milli) RealtimeLoop_NotifyInputChangedAt(qpc);
+    if (old != depth) RealtimeLoop_NotifyInputChangedAt(qpc);
 }
 
 bool Run(const Candidate& candidate, Proof proof)
@@ -627,7 +632,7 @@ bool Run(const Candidate& candidate, Proof proof)
                 irok_nd75::kColumns + event.column;
             const std::uint8_t diagnosticHid = proof.map[position];
             const std::uint16_t diagnosticOld = diagnosticHid
-                ? g_milli[diagnosticHid].load(std::memory_order_relaxed) : 0;
+                ? static_cast<std::uint16_t>(g_depth[diagnosticHid].load(std::memory_order_relaxed) * 1000.0f + 0.5f) : 0;
 #endif
             Publish(event, proof, qpc.QuadPart);
             g_liveEvents.fetch_add(1, std::memory_order_relaxed);
@@ -724,7 +729,7 @@ bool Run(const Candidate& candidate, Proof proof)
                 static_cast<unsigned long long>(diagnosticEvents[hid]),
                 static_cast<unsigned long long>(diagnosticReleases[hid]),
                 diagnosticMin[hid], diagnosticMax[hid],
-                g_milli[hid].load(std::memory_order_relaxed));
+                static_cast<std::uint16_t>(g_depth[hid].load(std::memory_order_relaxed) * 1000.0f + 0.5f));
 #endif
     if (!transportLost)
         session.Send(irok_nd75::BuildUnsubscribeRequest());
@@ -891,9 +896,10 @@ bool Owns(std::uint16_t hid)
         g_owned[hid].load(std::memory_order_relaxed) != 0;
 }
 
+float GetDepth(std::uint16_t hid) { return Owns(hid) ? g_depth[hid].load(std::memory_order_relaxed) : 0.0f; }
 std::uint16_t Get(std::uint16_t hid)
 {
-    return Owns(hid) ? g_milli[hid].load(std::memory_order_relaxed) : 0;
+    return Owns(hid) ? static_cast<std::uint16_t>(g_depth[hid].load(std::memory_order_relaxed) * 1000.0f + 0.5f) : 0;
 }
 
 void Telemetry(NativeAnalogBackendTelemetry* out)
@@ -921,7 +927,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out)
         ? static_cast<std::uint32_t>(std::min<std::uint64_t>(now - last,
             0xffffffffull)) : 0;
     _snwprintf_s(out->status, _countof(out->status), _TRUNCATE,
-        L"IROK ND75 M484 experimental, 81 mapped, raw 0..40, range_errors=%llu",
+        UiText(L"IROK ND75 M484 experimental, 81 mapped, raw 0..40, range_errors=%llu"),
         static_cast<unsigned long long>(g_outOfRange.load()));
 }
 }
@@ -947,6 +953,6 @@ const NativeAnalogBackendDescriptor& IrokNd75_GetNativeBackendDescriptor()
         &Owns,
         &Get,
         &Telemetry,
-    };
+     nullptr, +[](halljoy::observation::Sink sink) { g_observation.VisitDepth(sink,&Owns,&GetDepth); }, nullptr, &GetDepth};
     return descriptor;
 }

@@ -1,0 +1,48 @@
+[package]
+name = "halljoy-linux"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../HallJoyApp/build.rs"
+autobins = false
+default-run = "halljoy-linux"
+
+[[bin]]
+name = "halljoy-linux"
+path = "../HallJoyApp/src/main.rs"
+
+# Separate, non-setuid command for administrator-approved device rules.
+[[bin]]
+name = "halljoy-access"
+path = "src/access_helper.rs"
+
+[features]
+default = ["desktop"]
+# Built in two steps by tools/package_appimage.py.
+appimage = ["desktop", "dep:sha2"]
+desktop = ["dep:eframe", "dep:x11rb", "dep:ab_glyph", "dep:ksni", "dep:zbus", "dep:async-channel", "dep:futures-lite", "dep:raw-window-handle", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-plasma", "dep:wayland-protocols-wlr"]
+
+[dependencies]
+halljoy-mapping = { path = "../HallJoyRust", features = ["portable-hid-catalog"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ab_glyph = { version = "=0.2.32", optional = true }
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io"], optional = true }
+async-channel = { version = "=2.5.0", optional = true }
+futures-lite = { version = "=2.7.0", optional = true }
+ksni = { version = "=0.3.9", default-features = false, features = ["blocking", "async-io"], optional = true }
+raw-window-handle = { version = "=0.6.2", optional = true }
+evdev = "0.13.2"
+# Reuse winit's locked Wayland bindings for optional focus notifications.
+wayland-client = { version = "=0.31.15", optional = true }
+wayland-protocols = { version = "=0.32.13", features = ["client"], optional = true }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"], optional = true }
+wayland-protocols-plasma = { version = "=0.3.12", features = ["client"], optional = true }
+x11rb = { version = "=0.13.2", features = ["randr", "xkb", "xinput"], optional = true }
+libc = "0.2.191"
+sha2 = { version = "0.10.9", optional = true }
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+
+# Use the same EGL provider as eframe to exercise real GL/ES pixels offline.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glutin = { version = "=0.32.3", default-features = false, features = ["egl"] }

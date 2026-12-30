@@ -1,5 +1,14 @@
 #include "perf_trace.h"
 #include "keychron_onboard_identity.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "drunkdeer_rust_backend.h"
+struct HallJoyPackedKey { int hid, row, x, width, height; };
+extern "C" bool halljoy_layout_unpack_v1(const wchar_t (&input)[1024], HallJoyPackedKey& key,
+    wchar_t (&label)[1024]);
+extern "C" int halljoy_layout_choice_v1(bool automatic, int live, int cached, int manual, int defaultIndex);
+#include "keychron_far_backend.h"
+#include "nuphy_rust_backend.h"
+#endif
 #include "keyboard_layout.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -421,6 +430,16 @@ namespace
         const wchar_t* fourth = nullptr;
     };
     static constexpr LayoutMerge g_layoutMerges[] = {
+        {L"Akko 5075 V3 HE ANSI", L"Akko 5075 V5 HE ANSI",
+            L"Akko 5075 V3 HE + 5075 V5 HE ANSI", nullptr, L"Akko 5075 V3 HE / 5075 V5 HE ANSI"},
+        {L"HATOR Skyfall 80 MAG Ultima 8K Wireless ANSI", L"HATOR Skyfall 80 MAG Ultra 8K ANSI",
+            L"HATOR Skyfall 80 MAG Ultima 8K Wireless + Ultra 8K ANSI", nullptr,
+            L"HATOR Skyfall 80 MAG Ultima 8K Wireless / Skyfall 80 MAG Ultra 8K ANSI"},
+        {L"MonsGeek FUN60 Pro ANSI", L"MonsGeek FUN60 Ultra TMR ANSI",
+            L"MonsGeek FUN60 Pro + FUN60 Ultra TMR ANSI", L"MonsGeek FUN60 Max ANSI",
+            L"MonsGeek FUN60 Pro / Max / Ultra HE / Ultra TMR ANSI", L"MonsGeek FUN60 Ultra HE ANSI"},
+        {L"Everglide SU75 Pro ANSI",L"Everglide SU75 Pro V2 (SU75 Ultra) ANSI",
+            L"Everglide SU75 Pro + SU75 Pro V2 (SU75 Ultra) ANSI",nullptr,L"Everglide SU75 Pro / SU75 Pro V2 (SU75 Ultra) ANSI"},
         {L"EPOMAKER HE60 Wired ANSI", L"EPOMAKER HE60 Wireless ANSI", L"EPOMAKER HE60 Wired + Wireless ANSI",
             nullptr, L"EPOMAKER HE60 Wired / Wireless ANSI"},
         {L"EPOMAKER HE75 V2 ANSI", L"EPOMAKER HE75 V2 TMR ANSI", L"EPOMAKER HE75 V2 + HE75 V2 TMR ANSI",
@@ -462,6 +481,12 @@ namespace
             nullptr, L"MADLIONS MAD68HE / MAD68R / MAD68 HE V2 Flagship ANSI"},
         {L"IPI QBZ75 + Aurora 75 ANSI", L"IPI Aurora75 PRO ANSI", L"IPI QBZ75 + Aurora 75 + Aurora75 PRO ANSI",
             nullptr, L"IPI QBZ75 / Aurora 75 / Aurora75 PRO ANSI"},
+    };
+    // Additional retail names for an existing preset. Keep saved names and
+    // identity tokens stable. Linux consumes this list in build_layouts.rs.
+    struct LayoutLabel { const wchar_t* name; const wchar_t* label; };
+    static constexpr LayoutLabel g_layoutLabels[] = {
+        {L"ATK RS6 + RS6 Ultra + RS6 Air ANSI", L"ATK RS6 / RS6 Ultra / RS6 Air / RS6 V2 ANSI"},
     };
     static const LayoutMerge* MergeFor(const std::wstring& name) {
         for (const auto& merge : g_layoutMerges)
@@ -505,7 +530,7 @@ namespace
     static std::wstring g_lastAutomaticPreset;
     static std::wstring g_manualPreset;
     static std::uint64_t g_automaticToken = 0, g_automaticRevision = 0;
-    enum class AutomaticStatus { Disabled, Searching, Missing, Multiple, Matched, Remapped, MapFailed };
+    enum class AutomaticStatus { Disabled, Searching, Missing, Multiple, Matched, Remapped, MapFailed, WaitingAnalog };
     static AutomaticStatus g_automaticStatus = AutomaticStatus::Searching;
     static halljoy::layout_selection::FirstRun g_firstRunLayout;
 
@@ -578,6 +603,17 @@ namespace
     static bool ParsePackedKeyEntry(const wchar_t* packed, KeyDef& outKey, std::wstring& outLabel)
     {
         if (!packed || !packed[0]) return false;
+#if defined(HALLJOY_RUST_MAPPING)
+        wchar_t input[1024]{}, text[1024]{};
+        const auto length = wcsnlen_s(packed, 1024);
+        if (length >= 1023) return false;
+        std::copy_n(packed, length, input);
+        HallJoyPackedKey key{};
+        if (!halljoy_layout_unpack_v1(input, key, text)) return false;
+        outKey = {nullptr, static_cast<uint16_t>(key.hid), key.row, key.x, key.width, key.height};
+        outLabel = text;
+        return true;
+#else
 
         std::vector<std::wstring> f;
         f.emplace_back();
@@ -644,6 +680,7 @@ namespace
             }
         }
         return true;
+#endif
     }
 
     static std::wstring BuildPackedKeyEntry(const KeyDef& k)
@@ -889,6 +926,9 @@ namespace
 
     static void BuildUniformDisplayX(const std::vector<KeyDef>& keys, int gap, std::vector<int>& outX)
     {
+#if defined(HALLJOY_RUST_MAPPING)
+        KeyboardLayout_DisplayX(keys, gap, outX);
+#else
         outX.resize(keys.size());
         for (size_t i = 0; i < keys.size(); ++i)
             outX[i] = keys[i].x;
@@ -917,6 +957,7 @@ namespace
                 x += keys[(size_t)id].w + gap;
             }
         }
+#endif
     }
 
     static void RefreshOverlaySnapshot()
@@ -1136,9 +1177,9 @@ namespace
         }
     }
 
-    static void EnsureInit()
+    static void EnsureInit(bool includeUserPresets = true)
     {
-        std::call_once(g_initOnce, []()
+        std::call_once(g_initOnce, [includeUserPresets]()
         {
             const ULONGLONG started = GetTickCount64();
             // Built-ins live in memory. Existing files are optional overrides.
@@ -1149,6 +1190,7 @@ namespace
                 halljoy::perf::Scope builtins("layout.catalog.builtins");
                 AddBuiltinDefaults();
             }
+            if (includeUserPresets)
             {
                 halljoy::perf::Scope files("layout.catalog.user_files");
                 LoadPresetsFromDir();
@@ -1172,6 +1214,14 @@ int KeyboardLayout_Count()
     EnsureInit();
     return (int)g_activeKeys.size();
 }
+
+#if defined(HALLJOY_RUST_MAPPING)
+bool KeyboardLayout_InitOverlayTestPresets()
+{
+    EnsureInit(false);
+    return g_renderSnapshot.load(std::memory_order_acquire) != nullptr;
+}
+#endif
 
 std::shared_ptr<const KeyboardLayoutSnapshot> KeyboardLayout_GetOverlaySnapshot()
 {
@@ -1244,6 +1294,8 @@ std::wstring KeyboardLayout_GetPresetDisplayName(int idx)
         if (merge.displayName) { name = merge.displayName; break; }
         break;
     }
+    for (const auto& entry : g_layoutLabels)
+        if (name == entry.name) return entry.label;
     // Use one separator for model groups, including source-defined groups that
     // do not pass through g_layoutMerges. Attached model suffixes (60HE+) stay.
     for (size_t separator = 0; (separator = name.find(L" + ", separator)) != std::wstring::npos; separator += 3)
@@ -1453,7 +1505,11 @@ bool KeyboardLayout_TestFirstRunSelection()
         ok &= !IsUneditedMergedLegacy(legacy);
         legacy.labels[0] = first->keys[0].label; legacy.uniformSpacing = true;
         ok &= !IsUneditedMergedLegacy(legacy);
-        if (!ok) throw std::runtime_error("Merged layout regression: " + std::string(merge.name, merge.name + wcslen(merge.name)));
+        if (!ok) {
+            const auto utf8Name = fs::path(merge.name).u8string();
+            throw std::runtime_error("Merged layout regression: " +
+                std::string(reinterpret_cast<const char*>(utf8Name.data()), utf8Name.size()));
+        }
     }
     KeyboardLayout_SetOverlayPresetIndex(previousOverlayIndex);
     KeyboardLayout_ArmFirstRunSelection();
@@ -1888,6 +1944,16 @@ bool KeyboardLayout_LoadFromIni(const wchar_t* path)
     GetPrivateProfileStringW(L"KeyboardLayout",L"LastAutomaticPreset",L"",cached,_countof(cached),path);
     const int cachedIndex=FindPresetByName(ResolveSavedPresetName(cached));
     if(cachedIndex>=0)g_lastAutomaticPreset=g_presets[cachedIndex].name;
+#if defined(HALLJOY_RUST_MAPPING)
+    wchar_t manual[128]{};
+    GetPrivateProfileStringW(L"KeyboardLayout", L"PresetName", L"", manual, _countof(manual), path);
+    const int requested = manual[0] ? FindPresetByName(ResolveSavedPresetName(manual)) : -1;
+    const int fallback = requested >= 0 ? requested : DefaultPresetIndex();
+    g_manualPreset = g_presets[fallback].name;
+    g_automaticPreview = automatic && cachedIndex >= 0;
+    ActivatePreset(halljoy_layout_choice_v1(automatic != 0, -1, cachedIndex, requested, fallback));
+    return true;
+#else
     auto restorePreview=[&](){
         if(KeyboardLayout_GetAutomatic() && cachedIndex>=0){
             ActivatePreset(cachedIndex);g_automaticPreview=true;
@@ -1911,6 +1977,7 @@ bool KeyboardLayout_LoadFromIni(const wchar_t* path)
     g_manualPreset = g_presets[g_currentPresetIdx].name;
     restorePreview();
     return true;
+#endif
 }
 
 bool KeyboardLayout_SaveToIni(const wchar_t* path)
@@ -1937,6 +2004,7 @@ const wchar_t* KeyboardLayout_GetAutomaticStatus()
     case AutomaticStatus::Disabled: return L"Manual layout; device remapping is ignored.";
     case AutomaticStatus::Searching: return L"Searching for a supported keyboard...";
     case AutomaticStatus::Multiple: return L"Multiple HallJoy-supported devices connected. Choose a layout manually.";
+    case AutomaticStatus::WaitingAnalog: return L"Keyboard identified; waiting for analog data.";
     case AutomaticStatus::Matched: return L"Automatic layout selected. Device remapping is unavailable.";
     case AutomaticStatus::Remapped: return L"Automatic layout selected; device key assignments applied.";
     case AutomaticStatus::MapFailed: return L"Device assignments could not be matched. Choose a layout manually.";
@@ -1965,6 +2033,7 @@ bool KeyboardLayout_UpdateAutomatic(bool searchCompleted, const BackendAnalogTel
     const auto oldRevision=g_automaticRevision, oldToken=g_automaticToken;
     const wchar_t* name=nullptr;
     std::uint64_t token=0;
+    bool identityPreview=false;
     int nativeCount=0;
     for (int i=0;i<t.nativeProtocolCount && i<kBackendMaxNativeProtocols;++i)
         if (t.nativeProtocols[i].connected) ++nativeCount;
@@ -1997,6 +2066,11 @@ bool KeyboardLayout_UpdateAutomatic(bool searchCompleted, const BackendAnalogTel
                 if(const auto* hero=halljoy::hero_family::Match(token))name=hero;
                 if(const auto* rm=halljoy::aula_rm_family::Match(token))name=rm;
                 if(token==halljoy::k4_onboard::kLayoutToken) name=halljoy::k4_onboard::kPreset;
+#if defined(HALLJOY_RUST_MAPPING)
+                if(const auto* farPreset=halljoy::keychron_far::MatchLayout(token)) name=farPreset;
+                if(const auto* drunkDeerPreset=halljoy::drunkdeer_rust::MatchLayout(token)) name=drunkDeerPreset;
+                if(const auto* nuphyPreset=halljoy::nuphy_rust::MatchLayout(token)) name=nuphyPreset;
+#endif
                 if(const auto* shark=halljoy::sharklayout::Match(token))name=shark;
 #if defined(HALLJOY_AULA_MINI60_NATIVE)
                 if(token==halljoy::mini60::LayoutToken)name=halljoy::mini60::Preset;
@@ -2008,12 +2082,26 @@ bool KeyboardLayout_UpdateAutomatic(bool searchCompleted, const BackendAnalogTel
 #endif
             }
     }
+    if(KeyboardLayout_GetAutomatic() && searchCompleted && count==0 && t.pluginDeviceCount==0) {
+        unsigned pending=0;
+        for(int i=0;i<t.nativeProtocolCount && i<kBackendMaxNativeProtocols;++i) {
+            const auto& n=t.nativeProtocols[i];
+            if(n.present && !n.connected && n.verifiedLayoutToken && (strcmp(n.id,"aula-f75")==0 || strcmp(n.id,"mchose-gt75")==0 ||
+               (strcmp(n.id,"aula-mini60-he-pro")==0 && n.vendorId==0x0c45 && n.productId==0x8043))) {
+                ++pending;token=n.verifiedLayoutToken;name=halljoy::layout_identity::Match(token);
+            }
+        }
+        if(pending==1 && name)identityPreview=true;
+        else if(pending>1){name=nullptr;token=0;g_automaticStatus=AutomaticStatus::Multiple;}
+    }
     int target=name ? FindPresetByName(name) : -1;
-    const auto remaps=target>=0 && token ? halljoy::native_layout::Read(token) : halljoy::native_layout::Snapshot{};
+    const auto remaps=target>=0 && token && !identityPreview ? halljoy::native_layout::Read(token) : halljoy::native_layout::Snapshot{};
     if (target>=0 && remaps.complete && (!g_automaticLocked || target!=g_currentPresetIdx ||
         token!=g_automaticToken || remaps.revision!=g_automaticRevision)) {
         // Validate the complete geometry association before changing any key.
         for (const auto& key:g_presets[target].keys) {
+            // Display-only controls have no analog/HID association to validate.
+            if (!key.hid) continue;
             bool found=false;
             for (std::size_t i=0;i<remaps.count;++i) if (remaps.keys[i].factory==key.hid) {found=true;break;}
             if (!found) {target=-1;g_automaticStatus=AutomaticStatus::MapFailed;break;}
@@ -2034,6 +2122,12 @@ bool KeyboardLayout_UpdateAutomatic(bool searchCompleted, const BackendAnalogTel
             g_automaticPreview=false;
         }
         g_automaticLocked=false;g_automaticToken=g_automaticRevision=0;
+    } else if(identityPreview) {
+        if(!g_automaticLocked && !g_automaticPreview)g_manualPreset=g_presets[g_currentPresetIdx].name;
+        if(target!=g_currentPresetIdx || (!g_automaticPreview && !g_automaticLocked) || g_automaticRevision)ActivatePreset(target);
+        g_lastAutomaticPreset=g_presets[target].name;g_automaticPreview=true;
+        g_automaticLocked=false;g_automaticToken=token;g_automaticRevision=0;
+        halljoy::native_layout::activeToken.store(0);g_automaticStatus=AutomaticStatus::WaitingAnalog;
     } else {
         const bool matchingPreview=g_automaticPreview && target==g_currentPresetIdx;
         if (!g_automaticLocked && !g_automaticPreview) g_manualPreset=g_presets[g_currentPresetIdx].name;
@@ -2050,6 +2144,7 @@ bool KeyboardLayout_UpdateAutomatic(bool searchCompleted, const BackendAnalogTel
                         const auto assigned=remaps.keys[i].assigned;
                         if (factory!=assigned || remaps.keys[i].labelHid || remaps.keys[i].label[0]) {
                             const auto display=remaps.keys[i].labelHid ? remaps.keys[i].labelHid : assigned;
+                            g_activeKeys[k].generatedUnassignedLabel = !assigned && !remaps.keys[i].label[0];
                             std::wstring label=remaps.keys[i].label[0] ? remaps.keys[i].label.data() : assigned ? L"" : L"Unassigned";
                             if (label.empty() && display) for (const auto& preset:g_presets) {
                                 for (std::size_t j=0;j<preset.keys.size();++j)
@@ -2302,6 +2397,149 @@ bool KeyboardLayout_TestAutomatic()
         KeyboardLayout_SetAutomatic(false);
         ok &= g_currentPresetIdx==2;
     }
+    // Exact F75 identity selects geometry before analog exists. Preview neither
+    // fabricates a connected source nor enables remaps, and stays render-stable.
+    for(const auto* product:{"F75HE-38A6-2729-ANSI","F75HE-38A6-2742-ANSI","F75HE-0C45-FEFE-ANSI","BOOM68-0C45-80B5-ANSI"}) {
+        KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);KeyboardLayout_SetAutomatic(true);
+        const bool boom=strncmp(product,"BOOM68",6)==0;
+        const auto f75Token=halljoy::layout_identity::Token(boom?"langtu-sonix":"aula-f75",product);
+        const auto* preset=halljoy::layout_identity::Match(f75Token);
+        ok &= preset && FindPresetByName(preset)>=0;
+        BackendAnalogTelemetry f75{};f75.nativeProtocolCount=1;
+        f75.nativeProtocols[0].present=true;f75.nativeProtocols[0].verifiedLayoutToken=f75Token;
+        strcpy_s(f75.nativeProtocols[0].id,"aula-f75");
+        KeyboardLayout_UpdateAutomatic(true,f75);
+        ok &= g_automaticPreview && !g_automaticLocked && g_automaticStatus==AutomaticStatus::WaitingAnalog &&
+            g_activeKeys.size()==(boom?67u:80u) && halljoy::native_layout::activeToken.load()==0;
+        const auto snapshot=KeyboardLayout_GetSnapshot();
+        ok &= !KeyboardLayout_UpdateAutomatic(true,f75) && KeyboardLayout_GetSnapshot()==snapshot;
+        f75.deviceCount=1;f75.nativeIdentityDeviceCount=1;f75.nativeProtocols[0].connected=true;
+        KeyboardLayout_UpdateAutomatic(true,f75);
+        ok &= g_automaticLocked && !g_automaticPreview && KeyboardLayout_GetSnapshot()==snapshot;
+        f75.deviceCount=0;f75.nativeProtocols[0].connected=false;
+        KeyboardLayout_UpdateAutomatic(true,f75);
+        ok &= g_automaticPreview && !g_automaticLocked && KeyboardLayout_GetSnapshot()==snapshot;
+        f75.nativeProtocolCount=2;f75.nativeProtocols[1]=f75.nativeProtocols[0];
+        KeyboardLayout_UpdateAutomatic(true,f75);
+        ok &= !g_automaticLocked && !g_automaticPreview && g_automaticStatus==AutomaticStatus::Multiple && g_currentPresetIdx==2;
+        KeyboardLayout_SetAutomatic(false);
+    }
+    // The AK980 identity can preview the official geometry while the
+    // read-only probe is still evaluating whether depths are usable.
+    {
+        KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);KeyboardLayout_SetAutomatic(true);
+        BackendAnalogTelemetry ak980{};ak980.nativeProtocolCount=1;
+        auto& n=ak980.nativeProtocols[0];n.present=true;n.vendorId=0x0c45;n.productId=0x8044;
+        n.verifiedLayoutToken=halljoy::layout_identity::Token("sonix-driveall","AK980MAX-0C45-8043");
+        strcpy_s(n.id,"aula-mini60-he-pro");
+        KeyboardLayout_UpdateAutomatic(true,ak980);
+        ok &= !g_automaticPreview && !g_automaticLocked && g_currentPresetIdx==2;
+        n.productId=0x8043;
+        KeyboardLayout_UpdateAutomatic(true,ak980);
+        ok &= n.verifiedLayoutToken && g_automaticPreview && !g_automaticLocked && g_activeKeys.size()==101 &&
+              g_automaticStatus==AutomaticStatus::WaitingAnalog && halljoy::native_layout::activeToken.load()==0;
+        ak980.nativeProtocolCount=2;ak980.nativeProtocols[1]=n;
+        KeyboardLayout_UpdateAutomatic(true,ak980);
+        ok &= !g_automaticPreview && !g_automaticLocked && g_currentPresetIdx==2 &&
+              g_automaticStatus==AutomaticStatus::Multiple;
+        KeyboardLayout_SetAutomatic(false);
+    }
+    // Exact SparkLink selectors appear after a live sample, and recover on reconnect.
+    for (const auto& [product, count] : {
+            std::pair{"SU75PRO-3002-00300002-ANSI", 81u},
+            std::pair{"SU75ULTRA-3007-00300007-ANSI", 81u},
+            std::pair{"FLASH75PRO-1A10-001A0010-ANSI", 82u}}) {
+        KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);KeyboardLayout_SetAutomatic(true);
+        const auto sparkToken=halljoy::layout_identity::Token("sparklink",product);
+        BackendAnalogTelemetry sparkTelemetry{};sparkTelemetry.deviceCount=1;sparkTelemetry.nativeIdentityDeviceCount=1;sparkTelemetry.nativeProtocolCount=1;
+        auto& n=sparkTelemetry.nativeProtocols[0];n.present=true;n.connected=true;n.verifiedLayoutToken=sparkToken;strcpy_s(n.id,"sparklink");
+        KeyboardLayout_UpdateAutomatic(true,sparkTelemetry);
+        ok &= sparkToken && g_automaticLocked && !g_automaticPreview && g_activeKeys.size()==count &&
+            FindPresetByName(halljoy::layout_identity::Match(sparkToken))==g_currentPresetIdx;
+        n.connected=false;n.verifiedLayoutToken=0;sparkTelemetry.deviceCount=0;
+        KeyboardLayout_UpdateAutomatic(true,sparkTelemetry);ok &= !g_automaticLocked;
+        n.connected=true;n.verifiedLayoutToken=sparkToken;sparkTelemetry.deviceCount=1;
+        KeyboardLayout_UpdateAutomatic(true,sparkTelemetry);ok &= g_automaticLocked && g_activeKeys.size()==count;
+        KeyboardLayout_SetAutomatic(false);ok &= g_currentPresetIdx==2;
+    }
+    {
+        KeyboardLayout_SetAutomatic(false);
+        KeyboardLayout_SetPresetIndex(2);
+        KeyboardLayout_SetAutomatic(true);
+        BackendAnalogTelemetry telemetry{};
+        telemetry.deviceCount=1;
+        telemetry.nativeIdentityDeviceCount=1;
+        telemetry.nativeProtocolCount=1;
+        auto& native=telemetry.nativeProtocols[0];
+        native.present=true;
+        native.connected=true;
+        strcpy_s(native.id,"steelseries_apex");
+        const auto apexToken=halljoy::layout_identity::Token("steelseries-apex","APEXPROMINIWIRELESS-1038-1626-ANSI");
+        native.verifiedLayoutToken=apexToken;
+        KeyboardLayout_UpdateAutomatic(true,telemetry);
+        ok &= apexToken && g_automaticLocked && g_activeKeys.size()==61 &&
+            FindPresetByName(L"SteelSeries Apex Pro Mini Wireless ANSI")==g_currentPresetIdx;
+        native.verifiedLayoutToken=0;
+        KeyboardLayout_UpdateAutomatic(true,telemetry);
+        ok &= !g_automaticLocked;
+        KeyboardLayout_SetAutomatic(false);
+    }
+    for(const auto& [protocol,product]:{
+            std::pair{"mchose-ace68","ACE68III-3837-3003"},
+            std::pair{"rongyuan-stream","RY1B-2729"},
+            std::pair{"rongyuan-snapshot","AKKOMOD68HE-3163"}}) {
+        KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);KeyboardLayout_SetAutomatic(true);
+        BackendAnalogTelemetry proof{};
+        proof.deviceCount=1;proof.nativeIdentityDeviceCount=1;proof.nativeProtocolCount=1;
+        auto& provider=proof.nativeProtocols[0];
+        provider.present=true;provider.connected=true;
+        provider.verifiedLayoutToken=halljoy::layout_identity::Token(protocol,product);
+        strcpy_s(provider.id,protocol);
+        KeyboardLayout_UpdateAutomatic(true,proof);
+        ok &= provider.verifiedLayoutToken && g_automaticLocked && g_activeKeys.size()==68 &&
+            FindPresetByName(halljoy::layout_identity::Match(provider.verifiedLayoutToken))==g_currentPresetIdx;
+        KeyboardLayout_SetAutomatic(false);ok &= g_currentPresetIdx==2;
+    }
+    // GT75 preview has81 magnetic keys plus two display-only RT controls.
+    {
+        KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);KeyboardLayout_SetAutomatic(true);
+        BackendAnalogTelemetry gt{};gt.nativeProtocolCount=1;
+        auto& n=gt.nativeProtocols[0];n.present=true;
+        n.verifiedLayoutToken=halljoy::layout_identity::Token("mchose-gt75","GT75-3837-302D-ANSI");
+        strcpy_s(n.id,"mchose-gt75");KeyboardLayout_UpdateAutomatic(true,gt);
+        ok &= g_automaticPreview && !g_automaticLocked && g_activeKeys.size()==83 && halljoy::native_layout::activeToken.load()==0;
+        const auto before=KeyboardLayout_GetSnapshot();
+        gt.deviceCount=1;gt.nativeIdentityDeviceCount=1;n.connected=true;KeyboardLayout_UpdateAutomatic(true,gt);
+        ok &= g_automaticLocked && !g_automaticPreview && KeyboardLayout_GetSnapshot()==before;
+        KeyboardLayout_SetAutomatic(false);
+    }
+    // Akko3131 has87 mapped keyboard positions and a display-only calculator.
+    // Both complete remaps and an unavailable cache must retain automatic geometry.
+    {
+        const auto akkoToken=halljoy::layout_identity::Token("rongyuan-snapshot","AKKO5087V3HE-3131");
+        const int akkoIndex=FindPresetByName(L"Akko 5087 V3 HE ANSI");
+        ok &= akkoToken && akkoIndex>=0;
+        if(akkoToken && akkoIndex>=0) {
+            KeyboardLayout_SetAutomatic(false);KeyboardLayout_SetPresetIndex(2);
+            KeyboardLayout_SetAutomatic(true);
+            t={};t.deviceCount=1;t.nativeIdentityDeviceCount=1;t.nativeProtocolCount=1;
+            t.nativeProtocols[0].connected=true;t.nativeProtocols[0].verifiedLayoutToken=akkoToken;
+            std::vector<halljoy::native_layout::Key> map;
+            unsigned display=0;
+            for(const auto& key:g_presets[akkoIndex].keys) {
+                if(key.hid) map.push_back({key.hid,key.hid});else ++display;
+            }
+            ok &= map.size()==87 && display==1 && g_presets[akkoIndex].keys.size()==88;
+            ok &= halljoy::native_layout::Publish(akkoToken,map.data(),map.size());
+            KeyboardLayout_UpdateAutomatic(true,t);
+            ok &= g_automaticLocked && g_currentPresetIdx==akkoIndex &&
+                g_automaticStatus==AutomaticStatus::Remapped && g_activeKeys.size()==88;
+            halljoy::native_layout::Clear(akkoToken);
+            KeyboardLayout_UpdateAutomatic(true,t);
+            ok &= g_automaticLocked && g_currentPresetIdx==akkoIndex && g_activeKeys.size()==88;
+            KeyboardLayout_SetAutomatic(false);
+        }
+    }
     // HERO84 complete remaps preserve physical geometry, including modifiers and Fn.
     {
         const auto heroToken=halljoy::layout_identity::Token("aula-hero84","110000000005");
@@ -2408,6 +2646,11 @@ bool KeyboardLayout_TryFirstRunSelection(bool searchCompleted, const BackendAnal
                 if(const auto* hero=halljoy::hero_family::Match(token))preset=hero;
                 if(const auto* rm=halljoy::aula_rm_family::Match(token))preset=rm;
                 if(token==halljoy::k4_onboard::kLayoutToken) preset=halljoy::k4_onboard::kPreset;
+#if defined(HALLJOY_RUST_MAPPING)
+                if(const auto* farPreset=halljoy::keychron_far::MatchLayout(token)) preset=farPreset;
+                if(const auto* drunkDeerPreset=halljoy::drunkdeer_rust::MatchLayout(token)) preset=drunkDeerPreset;
+                if(const auto* nuphyPreset=halljoy::nuphy_rust::MatchLayout(token)) preset=nuphyPreset;
+#endif
                 if(const auto* shark=halljoy::sharklayout::Match(token))preset=shark;
 #if defined(HALLJOY_AULA_MINI60_NATIVE)
                 if(token==halljoy::mini60::LayoutToken)preset=halljoy::mini60::Preset;

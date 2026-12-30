@@ -35,7 +35,8 @@ def main() -> int:
     helper = (PLUGIN / "halljoy_uap_pinned_owners.h").read_text(encoding="utf-8-sig")
     test = (ROOT / "tests" / "uap_snapshot_pinning_test.cpp").read_text(encoding="utf-8-sig")
     runner = (REPO / "tools" / "run_native_backend_checks.py").read_text(encoding="utf-8-sig")
-    build = (REPO / "tools" / "build.ps1").read_text(encoding="utf-8-sig")
+    from windows_build_contract import desktop_pipeline
+    build = desktop_pipeline()
     abi_check = (REPO / "tools" / "check_private_uap_abi.py").read_text(encoding="utf-8-sig")
 
     require("std::vector<std::shared_ptr<Device>> devices" in main_cpp,
@@ -89,10 +90,8 @@ def main() -> int:
             "portable test covers blocked copy, exact lifetime and coherent snapshots")
     require("uap_snapshot_pinning_test.cpp" in runner,
             "portable runner includes the exact production helper test")
-    require("uap_snapshot_pinning_static_audit.py" in build and
-            "halljoy_uap_pinned_owners.h" in build and
-            "uap_snapshot_pinning_test.cpp" in build,
-            "official build requires every V14-11C regression asset")
+    require("build_fixed_plugin.ps1" not in build and "--halljoy-require-no-uap" in build,
+            "production build excludes the retired plugin")
     require("pinned-snapshot stable-identity deadline-paced telemetry" in main_cpp and
             "pinned-snapshot stable-identity deadline-paced telemetry" in abi_check,
             "ABI runtime gate identifies the V14-11C private plugin")

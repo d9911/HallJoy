@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#include "ui_language.h"
 #include <windows.h>
 
 #include <atomic>
@@ -7,6 +8,9 @@
 
 #include "ini_util.h"
 #include "stability_trace.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_profile_storage.h"
+#endif
 
 static std::atomic<bool> g_sessionReadOnly{ false };
 void IniUtil_SetSessionReadOnly() noexcept { g_sessionReadOnly.store(true); }
@@ -88,10 +92,10 @@ namespace
                     GetCurrentProcessId(),
                     GetCurrentThreadId(),
                     sequence);
-                temporary_ = destination_ + suffix;
+                auto candidate = destination_ + suffix;
 
                 HANDLE file = CreateFileW(
-                    temporary_.c_str(),
+                    candidate.c_str(),
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ,
                     nullptr,
@@ -103,10 +107,10 @@ namespace
                     if (!CloseHandle(file))
                     {
                         error_ = NormalizeError(GetLastError(), ERROR_WRITE_FAULT);
-                        DeleteFileW(temporary_.c_str());
-                        temporary_.clear();
+                        DeleteFileW(candidate.c_str());
                         return false;
                     }
+                    temporary_.swap(candidate);
                     return true;
                 }
 
@@ -261,7 +265,33 @@ HallJoyPersistence::SaveResult IniUtil_SaveAtomic(
     Win32TransactionAdapter adapter(destinationPath, writer, validator, context);
     if (IniUtil_IsSessionReadOnly())
         return { HallJoyPersistence::SaveStage::Prepare, ERROR_WRITE_PROTECT };
+#if defined(HALLJOY_RUST_MAPPING)
+    using namespace halljoy::profile_storage;
+    static_assert(static_cast<std::uint32_t>(SaveStep::Replace) ==
+        static_cast<std::uint32_t>(HallJoyPersistence::SaveStage::Replace));
+    const auto step = [](void* context, std::uint32_t stage) noexcept -> std::uint32_t {
+        auto& transaction = *static_cast<Win32TransactionAdapter*>(context);
+        try {
+            bool success = false;
+            switch (static_cast<SaveStep>(stage)) {
+            case SaveStep::Prepare: success = transaction.Prepare(); break;
+            case SaveStep::Write: success = transaction.Write(); break;
+            case SaveStep::Flush: success = transaction.Flush(); break;
+            case SaveStep::Validate: success = transaction.Validate(); break;
+            case SaveStep::Replace: success = transaction.Replace(); break;
+            case SaveStep::Cleanup: transaction.Cleanup(); return 0;
+            }
+            return success ? 0u : NormalizeError(transaction.LastError(), ERROR_INVALID_FUNCTION);
+        } catch (...) {
+            return UINT32_MAX;
+        }
+    };
+    std::uint32_t error = 0;
+    const auto stage = halljoy_profile_save_v1(&adapter, step, &error);
+    return { static_cast<HallJoyPersistence::SaveStage>(stage), error };
+#else
     return HallJoyPersistence::SaveTransaction(adapter);
+#endif
 }
 
 const wchar_t* IniUtil_SaveStageName(HallJoyPersistence::SaveStage stage) noexcept
@@ -309,7 +339,7 @@ void IniUtil_ReportSaveFailure(
             stage,
             static_cast<unsigned long>(result.nativeError),
             path);
-        MessageBoxW(GetActiveWindow(), message, L"HallJoy - save failed", MB_OK | MB_ICONERROR);
+        MessageBoxW(GetActiveWindow(), message, UiText(L"HallJoy - save failed"), MB_OK | MB_ICONERROR);
     }
 #endif
 }

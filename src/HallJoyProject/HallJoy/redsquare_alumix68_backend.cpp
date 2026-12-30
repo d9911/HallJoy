@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
+#include "analog_depth_rust.h"
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -283,7 +285,7 @@ void Run(const std::wstring& path) {
             if (!hid) continue;
             const auto stroke = proto::SlotStroke(depth.data(), slot);
             const auto milli = proto::ToMilli(stroke);
-            g_depth.Publish(static_cast<std::uint8_t>(slot + 1), milli, now);
+            g_depth.PublishDepth(static_cast<std::uint8_t>(slot + 1), halljoy_depth_ratio(stroke,proto::kFullScaleStroke), now);
             if (InputTrace_IsBound(hid))
                 InputTrace_Source("alumix68", static_cast<unsigned>(slot), 0, stroke, milli, hid);
         }
@@ -352,6 +354,9 @@ void Notify() {
 bool Present() { return g_present.load(); }
 bool Connected() { return g_connected.load(); }
 bool Owns(std::uint16_t hid) { return Connected() && g_depth.Owns(hid); }
+float GetDepth(std::uint16_t hid) {
+    return Owns(hid) ? g_depth.ReadDepth(hid, GetTickCount64(), kRetentionMs).value : 0.0f;
+}
 std::uint16_t Get(std::uint16_t hid) {
     if (!Owns(hid)) return 0;
     return g_depth.Read(hid, GetTickCount64(), kRetentionMs).milli;
@@ -380,10 +385,10 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
             halljoy::layout_identity::Token("redsquare-alumix68", "RSQ20058-0C45-80A2");
     wcscpy_s(out->deviceName, L"Red Square Alumix 68");
     wcscpy_s(out->status, Connected()
-        ? L"Alumix 68: analog depth table active (firmware v1.30)"
+        ? UiText(L"Alumix 68: analog depth table active (firmware v1.30)")
         : g_blocked.load()
-            ? L"Alumix 68: unrecognized firmware version; not connected (see log)"
-            : L"Alumix 68: checking firmware");
+            ? UiText(L"Alumix 68: unrecognized firmware version; not connected (see log)")
+            : UiText(L"Alumix 68: checking firmware"));
 }
 }  // namespace
 
@@ -394,6 +399,6 @@ const NativeAnalogBackendDescriptor& RedSquareAlumix68_GetNativeBackendDescripto
         NativeAnalogProtocol::RedSquareAlumix68,
         NativeAnalogStartPhase::AfterRealtime,
         NativeAnalogBackendFlag_PolledTransport,
-        nullptr, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get, &Telemetry};
+        nullptr, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get, &Telemetry, nullptr, +[](halljoy::observation::Sink sink) { g_depth.Observations(sink); }, nullptr, &GetDepth};
     return d;
 }

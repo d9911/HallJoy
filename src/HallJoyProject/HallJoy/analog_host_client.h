@@ -11,8 +11,11 @@
 
 // Starts and supervises the crash-isolated analog host. All plugin/Soup/HID code
 // runs in a child process; these functions never load the SDK into HallJoy.
+bool AnalogHostClient_NativeOnly() noexcept;
 int AnalogHostClient_Initialise();
 bool AnalogHostClient_IsInitialised();
+// Control/lifecycle notification only; creates no thread, mapping or input work.
+void AnalogHostClient_SetObservationCapture(bool enabled) noexcept;
 // Coalesces a real Windows device-change event into a controlled restart of
 // the isolated UAP child. This never performs enumeration or waits on the
 // caller's thread; the supervisor owns termination, reap and replacement.

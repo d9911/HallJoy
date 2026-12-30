@@ -14,26 +14,27 @@ uap_main = (ROOT.parent.parent / 'third_party/UniversalAnalogPluginFixed/main.cp
 uap_patch = (ROOT.parent.parent / 'third_party/UniversalAnalogPluginFixed/tools/Apply-Soup-Madlions-Fix.ps1').read_text(encoding='utf-8-sig')
 uap_standard_sun = (ROOT.parent.parent / 'third_party/UniversalAnalogPluginFixed/abiv1-pluswooting.sun').read_text(encoding='utf-8')
 uap_native_sun = (ROOT.parent.parent / 'third_party/UniversalAnalogPluginFixed/abiv1-pluswooting-mad68native.sun').read_text(encoding='utf-8')
-native_build = (ROOT.parent.parent / 'tools' / 'build.ps1').read_text(encoding='utf-8-sig')
+from windows_build_contract import desktop_pipeline
+native_build = desktop_pipeline()
 mad = (ROOT / 'HallJoy/mad68pr_backend.cpp').read_text(encoding='utf-8-sig')
 
 checks = {
     'MAD68 descriptor is in central catalog': 'Mad68ProR_GetNativeBackendDescriptor' in catalog,
-    'MAD68 value enters common raw path': 'NativeAnalogBackends_ReadMilli(hidKeycode)' in backend,
-    'MAD68 enters multi-device max arbitration': 'result.milli = std::max' in registry,
+    'MAD68 value enters common raw path': 'NativeAnalogBackends_ReadDepth(hidKeycode)' in backend,
+    'MAD68 enters multi-device max arbitration': 'result.depth = std::max' in registry,
     'UAP stays available for other analogue keyboards': 'cache.wootingReady && (modeCode != 0 ||' in backend and 'cache.hasAuthoritativeProviderV2' in backend,
     'digital depth emulation is absent': 'ReadDigitalFallback01' not in backend,
     'native UAP child excludes only capability-validated exact interfaces': 'halljoy_uap_native_hid_excluded' in uap_main and 'HALLJOY_UAP_NATIVE_HID_PATHS' in uap_main and 'UAP_EXCLUDE_HALLJOY_NATIVE=1' in uap_native_sun,
     'normal UAP target remains unchanged': 'UAP_EXCLUDE_HALLJOY_NATIVE=1' not in uap_standard_sun,
-    'native build explicitly selects dedicated UAP': '-ExcludeMad68ProRNative' in native_build,
+    'native build requires the Rust image without UAP': '--run cargo build --locked --release' in native_build and '--manifest-path $manifest --bin HallJoy' in native_build and '--halljoy-require-no-uap' in native_build,
     'native UAP preserves baseline hotplug policy': 'UAP_DISABLE_HOTPLUG=1' in uap_native_sun and 'UAP_DISABLE_HOTPLUG=1' in uap_standard_sun,
     'native exclusion happens before Soup CreateFileW': 'HallJoy native analogue pre-open exclusion' in uap_patch and 'before CreateFileW' in uap_patch,
     'normal UAP initialization preserved': 'wootingInit = wooting_analog_initialise();' in backend,
-    'normal embedded UAP preparation preserved': 'EmbeddedAnalogStack_Prepare' in main,
-    'normal UAP resource preserved': 'universal_analog_abiv1.dll' in resource,
+    'startup no longer prepares a plugin': 'EmbeddedAnalogStack_Prepare' not in main,
+    'UAP resource is absent': 'universal_analog_abiv1.dll' not in resource,
     'realtime curve path consumes common raw': 'float raw = ReadRaw01Cached(hidKeycode, cache);' in backend,
-    'UI publication receives filtered analog': 'g_uiAnalogM[hid].store(newV' in backend,
-    'blue keyboard render consumes standard UI analog': 'BackendUI_GetAnalogMilli(hid)' in render,
+    'UI publication receives filtered analog': 'float previewFiltered = filtered;' in backend and 'g_uiAnalogM[hid].store(previewFiltered' in backend,
+    'blue keyboard render consumes standard UI analog': 'BackendUI_GetAnalogDepth(hid)' in render,
     'ViGEm report builder consumes filtered analog': (
         'static PadFramePair BuildReportFramesForPad' in backend and
         'ReadFilteredPair' in backend and
@@ -64,4 +65,4 @@ if failed:
         print(' - ' + name)
     sys.exit(1)
 print('\nHALLJOY_ROUTE_AUDIT=PASS')
-print('route=MAD68 descriptor -> NativeAnalogBackends_ReadMilli -> curve -> UI + ViGEm')
+print('route=MAD68 descriptor -> NativeAnalogBackends_ReadDepth -> curve -> UI + ViGEm')

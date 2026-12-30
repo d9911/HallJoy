@@ -1,8 +1,10 @@
+#include "ui_language.h"
 #include "input_path_diagnostics.h"
 #if defined(HALLJOY_ATTACKSHARK_PRO_DIAGNOSTIC) || defined(HALLJOY_ATTACKSHARK_NATIVE)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "analog_depth_rust.h"
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -10,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include "keyboard_communication_health.h"
+#include "keyboard_support_status.h"
+#include "support_notice_catalog.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +31,7 @@
 #include "attackshark_pro_native_model.h"
 #include "attackshark_pro_layout_identity.h"
 #include "rongyuan_stream_protocol.h"
+#include "rongyuan_snapshot_protocol.h"
 #include "native_analog_backend.h"
 #include "native_analog_backend_registry.h"
 #include "configured_xusb_builder.h"
@@ -134,10 +139,10 @@ void PumpNative(){
    if(raw)++positive;
 #endif
    const unsigned routed=layerState.Route(slot,raw,fnDown,*profile);
-   const auto milli=static_cast<std::uint16_t>(halljoy::sharkplay::Milli(raw,static_cast<unsigned>(Load(shared->units))));
+   const auto depth=halljoy_depth_ratio(raw*10, static_cast<unsigned>(Load(shared->units))*35);
    const auto stamp=fresh?now-DWORD(tick-pageTicks[page]):now;
-   changed=nativeValues.Publish(static_cast<std::uint8_t>(slot+1),routed==profile->factory[slot]?milli:0,stamp)||changed;
-   changed=fnValues.Publish(static_cast<std::uint8_t>(slot+1),routed==profile->fn[slot]?milli:0,stamp)||changed;
+   changed=nativeValues.PublishDepth(static_cast<std::uint8_t>(slot+1),routed==profile->factory[slot]?depth:0.0f,stamp)||changed;
+   changed=fnValues.PublishDepth(static_cast<std::uint8_t>(slot+1),routed==profile->fn[slot]?depth:0.0f,stamp)||changed;
   }
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
   if(positive)halljoy::input_path::Add(blocking,halljoy::input_path::SourcePositive);
@@ -246,7 +251,7 @@ std::uint64_t InventorySignature(const std::vector<std::string>& records){
 struct Session {
  unsigned wireCount[4]{},wireDelay[4]{};ULONGLONG wireNext[4]{};
  // The board answered belongs to the RongYuan stream backend on this VID/PID.
- bool streamOwned=false;unsigned streamBoard=0;
+ bool streamOwned=false,snapshotOwned=false;unsigned streamBoard=0;
  Handle device;Handle timer=PreciseTimer();unsigned delay=1,errors=0,identity=0;std::uint64_t calls=0,totalUs=0,maxUs=0,maxWaitUs=0,maxSetUs=0,maxGetUs=0;ULONGLONG began=GetTickCount64();
  DWORD firstOpenError=0,lastOpenError=0,accessMode=GENERIC_READ|GENERIC_WRITE,shareMode=0;
  explicit Session(const Device& d){
@@ -314,6 +319,10 @@ struct Session {
    // Another backend owns this keyboard: stop at once, its admission must not race
    // further exclusive probe handles and feature exchanges.
    if(Identity(a) && Identity(a)==Identity(b) && halljoy::ry_stream::Find(Identity(a),0x3151,d.pid)){streamOwned=true;streamBoard=Identity(a);return false;}
+   const auto* snapshot=halljoy::rongyuan::Find(Identity(a));
+   if(snapshot && snapshot->pid==d.pid && Identity(a)==Identity(b)) {
+    streamOwned=true;snapshotOwned=true;streamBoard=Identity(a);return false;
+   }
    Line("identity_attempt delay_ms="+std::to_string(delay)+" id="+std::to_string(Identity(a))+" repeated_id="+std::to_string(Identity(b))+" reply_command="+std::to_string(a[1])+" repeated_command="+std::to_string(b[1])+" report_id="+std::to_string(b[0])+" ordinal="+std::to_string(d.ordinal)+" pid="+std::to_string(d.pid)+" attempt="+std::to_string(attempt+1));
   }return false;
  }
@@ -387,7 +396,7 @@ int Capture(){
   bool identityRejected=false,otherFailure=false,streamOwned=false;
   for(const auto& d:devices){
    if(Stop())return 4;Session s(d);if(!s.device){otherFailure=true;Line("status state=5");continue;}
-   unsigned usb=0;if(!s.Identify(d,usb)){identityRejected=true;streamOwned=streamOwned||s.streamOwned;Line(s.streamOwned?"identity_stream_owned board="+std::to_string(s.streamBoard)+" pid="+std::to_string(d.pid):"identity_rejected no_depth_commands=1");continue;}
+   unsigned usb=0;if(!s.Identify(d,usb)){identityRejected=true;streamOwned=streamOwned||s.streamOwned;Line(s.streamOwned?std::string(s.snapshotOwned?"identity_snapshot_owned board=":"identity_stream_owned board=")+std::to_string(s.streamBoard)+" pid="+std::to_string(d.pid):"identity_rejected no_depth_commands=1");continue;}
    const bool playable=halljoy::sharkplay::Supported(s.identity,usb);
    Line("identity_result ordinal="+std::to_string(d.ordinal)+" pid="+std::to_string(d.pid)+" board="+std::to_string(s.identity)+" usb="+std::to_string(usb)+" accepted="+std::to_string(playable));
 #if !defined(HALLJOY_ATTACKSHARK_PRO_DIAGNOSTIC)
@@ -471,7 +480,7 @@ void ReceiveLine(const std::string& line){
  // Preserve deferred ownership classification until the identity reply arrives.
  if(line.rfind("session_open ",0)==0){evidence("session_open",{"ordinal=","pid=","opened=","first_error=","final_error=","access=","share="});return;}
  if(g_pendingAccessError){
-  if(line.rfind("identity_stream_owned ",0)==0)g_pendingAccessError=0;
+  if(line.rfind("identity_stream_owned ",0)==0 || line.rfind("identity_snapshot_owned ",0)==0)g_pendingAccessError=0;
   else if(line.rfind("identity_pair_rejected ",0)!=0 && line.rfind("identity_attempt ",0)!=0){
    halljoy::keyboard_support::ReportCommunicationAccessFailure(17,g_pendingAccessError);g_pendingAccessError=0;}
  }
@@ -500,6 +509,7 @@ void ReceiveLine(const std::string& line){
  if(line.rfind("identity_pair_rejected ",0)==0)SupportLog_Event("shark.identity_pair_rejected",number("board="),SupportLog_Data(number("pid=")));
  if(line.rfind("identity_rejected ",0)==0)SupportLog_Event("shark.identity_rejected",1);
  if(line.rfind("identity_stream_owned ",0)==0)SupportLog_Event("shark.identity_stream_owned",number("board="),SupportLog_Data(number("pid=")));
+ if(line.rfind("identity_snapshot_owned ",0)==0)SupportLog_Event("shark.identity_snapshot_owned",number("board="),SupportLog_Data(number("pid=")));
  if(line.rfind("identity_waiting_for_change ",0)==0)SupportLog_Event("shark.identity_waiting",number("passes="),SupportLog_Data(number("pid=")));
  const char* failures[]={"inventory_failed","inventory_detail_failed","metadata_open_failed","attributes_failed",
   "preparsed_data_failed","caps_failed","exclusive_open_failed","set_feature_failed","get_feature_failed"};
@@ -781,11 +791,18 @@ void SelfTest(){
  // Exercise each exact model through the same shared-page/registry path.
  for(const auto& profile:halljoy::sharkplay::Profiles){
   ClearNative();for(auto& page:shared->pages)InterlockedExchange(&page.sequence,0);
-  InterlockedExchange(&shared->identity,profile.id);InterlockedExchange(&shared->usb,0x500);InterlockedExchange(&shared->units,200);
+  InterlockedExchange(&shared->identity,profile.id);InterlockedExchange(&shared->pid,profile.pid);
+  InterlockedExchange(&shared->usb,0x500);InterlockedExchange(&shared->units,200);
   Report empty{},keys{};PublishPage(profile.fnSlot/32,empty);keys[1+2*14]=350&255;keys[2+2*14]=350>>8;
   PublishPage(0,keys);PumpNative();Require(NativeAnalogBackends_ReadMilli(26).milli==500);
   NativeAnalogBackendTelemetry telemetry{};SharkTelemetry(&telemetry);
-  Require(telemetry.connected && telemetry.verifiedLayoutToken==halljoy::sharklayout::Token(profile.id));
+  Require(telemetry.connected && telemetry.verifiedBoardId==profile.id &&
+      telemetry.verifiedLayoutToken==halljoy::sharklayout::Token(profile.id));
+  using namespace halljoy::keyboard_support;
+  const auto notice = NativeNotice(17, telemetry.verifiedLayoutToken, telemetry.connected, telemetry.productId)
+      & NativeBoardNoticeMask(17, telemetry.vendorId, telemetry.productId, telemetry.verifiedBoardId);
+  if (profile.id == 3743) Require(notice == 0 && telemetry.productId == 0x5029);
+  if (profile.id == 3754) Require((notice & AttackShark) != 0 && telemetry.productId == 0x5029);
   if(telemetry.verifiedLayoutToken)Require(halljoy::sharklayout::Match(telemetry.verifiedLayoutToken)!=nullptr);
   // Every mapped position must reach native publication, including page3/numpad.
   for(unsigned slot=0;slot<128;++slot){
@@ -802,7 +819,7 @@ void SelfTest(){
   }
  }
  ClearNative();InterlockedExchange(&shared->identity,0);InterlockedExchange(&shared->units,100);
- NativeAnalogBackendTelemetry disconnected{};SharkTelemetry(&disconnected);Require(!disconnected.verifiedLayoutToken);
+ NativeAnalogBackendTelemetry disconnected{};SharkTelemetry(&disconnected);Require(!disconnected.verifiedLayoutToken && !disconnected.verifiedBoardId);
  parentStop=false;Require(RunChild(L"test-pipe",1000)==0 && pipeTestSeen);
  Require(NativeAnalogBackends_ReadMilli(26).milli==500);ClearNative();InterlockedExchange(&shared->identity,0);
  Require(RunChild(L"test-failure",1000)==19);
@@ -924,17 +941,27 @@ halljoy::lifecycle::StopResult SharkStop(halljoy::lifecycle::GenerationId genera
 }
 bool SharkConnected(){const auto last=nativeLast.load();return nativeReady && !parentStop && last && GetTickCount64()-last<=500;}
 bool SharkOwns(std::uint16_t hid){return SharkConnected() && (nativeValues.Owns(hid) || fnValues.Owns(hid));}
+float SharkGetDepth(std::uint16_t hid) {
+ if(!SharkOwns(hid)) return 0.0f;
+ const auto now=GetTickCount64();
+ return std::max(nativeValues.ReadDepth(hid,now,FreshBudget()).value,fnValues.ReadDepth(hid,now,FreshBudget()).value);
+}
 std::uint16_t SharkGet(std::uint16_t hid){if(!SharkOwns(hid))return 0;const auto now=GetTickCount64();
  return std::max(nativeValues.Read(hid,now,FreshBudget()).milli,fnValues.Read(hid,now,FreshBudget()).milli);}
 void SharkTelemetry(NativeAnalogBackendTelemetry* out){
  if(!out)return;*out={};out->connected=SharkConnected();out->present=out->connected;
  const auto* profile=activeProfile.load();out->vendorId=0x3151;out->productId=profile?static_cast<std::uint16_t>(shared && Load(shared->pid)?Load(shared->pid):profile->pid):0;out->usagePage=0xffff;out->usage=2;
- if(out->connected && profile)out->verifiedLayoutToken=halljoy::sharklayout::Token(profile->id);
+ if(out->connected && profile) {
+  out->verifiedLayoutToken=halljoy::sharklayout::Token(profile->id);
+  out->verifiedBoardId=profile->id;
+ }
  if(profile)for(auto hid:profile->factory)if(hid)++out->mappedKeys;
  out->activeKeys=nativeValues.Active(GetTickCount64())+fnValues.Active(GetTickCount64());out->nominalRawLevels=shared?static_cast<unsigned>(Load(shared->units))*35/10+1:0;
  out->inputReportBytes=65;out->outputReportBytes=65;out->successfulUpdates=nativeUpdates.load();
  const auto last=nativeLast.load();out->lastUpdateAgeMs=last?static_cast<std::uint32_t>(GetTickCount64()-last):0;
- wcscpy_s(out->status,profile && (profile->id==3123 || profile->id==2308)?L"ATTACK SHARK: wired analog; factory Fn layer":L"ATTACK SHARK: factory Fn layer; provisional 3.5 mm range; testing incomplete");
+ const bool confirmed = profile && (profile->id==3123 || profile->id==2308 ||
+     halljoy::keyboard_support::IsAttackSharkR98He(out->vendorId, out->productId, out->verifiedBoardId));
+ wcscpy_s(out->status,confirmed?UiText(L"ATTACK SHARK: wired analog; factory Fn layer"):UiText(L"ATTACK SHARK: factory Fn layer; provisional 3.5 mm range; testing incomplete"));
 }
 }
 const NativeAnalogBackendDescriptor& Shark_GetNativeBackendDescriptor(){
@@ -942,7 +969,7 @@ const NativeAnalogBackendDescriptor& Shark_GetNativeBackendDescriptor(){
  kNativeAnalogBackendAbiVersion,sizeof(NativeAnalogBackendDescriptor),"attackshark-pro",L"ATTACK SHARK RY5088 magnetic keyboards",
  NativeAnalogProtocol::AttackSharkX65Pro,NativeAnalogStartPhase::AfterRawInput,
  NativeAnalogBackendFlag_PolledTransport|NativeAnalogBackendFlag_ReadOnlyProbe|NativeAnalogBackendFlag_RequiresRawInput,
- nullptr,&SharkStart,&SharkStop,nullptr,&SharkConnected,&SharkConnected,&SharkOwns,&SharkGet,&SharkTelemetry};
+ nullptr,&SharkStart,&SharkStop,nullptr,&SharkConnected,&SharkConnected,&SharkOwns,&SharkGet,&SharkTelemetry, nullptr, +[](halljoy::observation::Sink sink) { nativeValues.Observations(sink); fnValues.Observations(sink); }, nullptr, &SharkGetDepth};
  return descriptor;
 }
 #endif

@@ -212,8 +212,8 @@ def main() -> int:
             "active_before_clear" in backend[disconnect_event:disconnect_event + 700] and
             "published_active_after_clear" in backend[disconnect_event:disconnect_event + 700],
             "disconnect evidence is emitted after authoritative values are neutralized")
-    require("Production image contains isolated Aula diagnostic telemetry" in read(REPO / "tools" / "build.ps1") and
-            all(token in read(REPO / "tools" / "build.ps1") for token in (
+    require("Production image contains isolated Aula diagnostic telemetry" in read(REPO / "tools" / "test_rust_image.ps1") and
+            all(token in read(REPO / "tools" / "test_rust_image.ps1") for token in (
                 "'matrix.health'", "'matrix.activity'", "'matrix.session_summary'",
                 "'matrix.coverage'", "'ten_key_gate=1'")),
             "official production packaging fails if high-detail Aula telemetry leaks into the image")
@@ -324,7 +324,8 @@ def main() -> int:
             "out->accessBusy = out->present && !out->connected" in backend and
             "dst.accessBusy=n.present && !n.connected && n.accessBusy;" in collect and
             "BusyNotice(device.present, device.connected, device.accessBusy)" in ui and
-            "Keyboard found, but another app is using it" in page and
+            "Keyboard HID interface is busy" in page and
+            "Windows reported a sharing or lock violation" in page and
             "access_busy=%d" in support_log,
         "a found keyboard held by another program shows its own notice, not 'no supported keyboard'")
     for name in ("mg75_pro_backend.cpp", "slice75_backend.cpp", "neo65_backend.cpp",

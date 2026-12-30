@@ -16,16 +16,37 @@ def norm(s):return re.sub('[^a-z0-9]','',s.lower())
 
 
 def audit(catalog):
-    names={line.split('\t')[1] for line in Path(catalog).read_text(encoding='utf-8').splitlines()}
+    exported = [line.split('\t') for line in Path(catalog).read_text(encoding='utf-8').splitlines()]
+    names = {row[1] for row in exported}
     notices=json.loads((ROOT/'docs/development/keyboard_support_notices.json').read_bytes())
     specs=json.loads((ROOT/'tools/layout_catalog.json').read_bytes())['brands']
     tokens={p:m for spec in specs.values() for m in spec.get('models',[]) for p in m['products']}
+    # Native Rust additions have no entry in the frozen C++ layout pipeline.
+    path = 'docs/research/rongyuan-stream/akko_5075_v5_tmr_ansi.json'
+    tmr = json.loads((ROOT/path).read_bytes())
+    assert tmr['identity']['products'] == ['RY1B-3800'] and tmr['identity']['requiresVerifiedSession']
+    assert tmr['identity']['protocol'] == 'rongyuan-stream' and 'RY1B-3800' not in tokens
+    tokens['RY1B-3800'] = {'source':path}
+    geometry = [(k['hid'],k['x'],k['y'],k['w'],k['h'],k['label']) for k in tmr['keys']]
+    compiled = [(*map(int, row[3:8]), row[10]) for row in exported
+                if row[1] == tmr['name']]
+    assert compiled == geometry and len(compiled) == 83, 'TMR compiled ANSI geometry'
     profiles=json.loads((ROOT/'docs/research/rongyuan-stream/profiles.json').read_bytes())
+    for additional in ('fun60-max-2306', 'fun87-he-4088'):
+        profiles.append(json.loads((ROOT/f'docs/research/rongyuan-stream/{additional}.json').read_bytes())['profile'])
+    profiles.append(json.loads((ROOT/'docs/research/rongyuan-stream/akko-5075-v3-he.json').read_bytes()))
+    fun60_he = json.loads((ROOT/'docs/research/rongyuan-stream/fun60-ultra-he.json').read_bytes())
+    profiles.extend(fun60_he['models'])
     # Supplemental v4 evidence does not rewrite the frozen original client batch.
     from keydous_nj98v4s import checked_profile
+    from akko_5075_v5_profiles import checked_akko5075_profiles
+    from urx_core75he_profiles import checked_urx_core75he
     profiles.append(checked_profile())
+    profiles.extend(checked_akko5075_profiles())
+    profiles.extend(checked_urx_core75he())
     held={r['product']:r['reason'] for r in json.loads((ROOT/'docs/research/rongyuan-layouts/inventory.json').read_bytes())['held']}
     aliases={('ATTACK SHARK','X65'):'ATTACK SHARK X65 Pro HE ANSI',
+             ('AULA','WIN 68 HE'):'Aula WIN 68 HE Standard ANSI',
              ('AULA','WIN 68 HE MAX'):'Aula WIN 68 HE PRO / MAX ANSI',
              # One Sheet row, three official firmware products (iLLumiPC names).
              ('Redragon','K686 HE'):('Redragon K686BG-RGB-M ANSI','Redragon K686BG-RGB-M ISO','Redragon K686RGB-M ISO'),
@@ -35,14 +56,26 @@ def audit(catalog):
         for model in group['models']:
             brand,label=model['brand'],model['model']
             r=dict(brand=brand,model=label,protocolGroup=group['id'])
-            if group['id']=='RongYuanStream':
+            if (brand, label) == ('Bloody', 'MS98 Plus'):
+                assert group['id'] == 'Bloody'
+                name = 'Bloody MS98 Plus ANSI'
+                keys = [row for row in exported if row[1] == name]
+                codes = {int(row[3]) for row in keys}
+                assert len(keys) == len(codes) == 99 and {0x46, 0x58, 0x62, 0x409} <= codes, name
+                r.update(coverage='complete', presets=[name])
+            elif group['id']=='RongYuanStream':
                 revisions=[p for p in profiles if norm(p['brand'])==norm(brand) and norm(p['model'])==norm(label)]
                 assert revisions,(brand,label)
                 covered=[p for p in revisions if p['product'] in tokens]
                 selectors=sorted({tokens[p['product']]['source'] for p in covered})
                 presets=[]
                 for path in selectors:
-                    report=json.loads((ROOT/path).read_bytes());assert report['name'] in names;presets.append(report['name'])
+                    name = json.loads((ROOT/path).read_bytes())['name']
+                    # Board 3703's historical selector contains the region twice.
+                    if name == 'EPOMAKER G84 HE JIS JIS' and 'EPOMAKER G84 HE JIS' in names:
+                        name = 'EPOMAKER G84 HE JIS'
+                    assert name in names, name
+                    presets.append(name)
                 r.update(coverage='complete' if len(covered)==len(revisions) else 'partial' if covered else 'missing',
                          presets=presets,coveredBoards=[p['board'] for p in covered],
                          skipped=[dict(board=p['board'],reason=held.get(p['product'],'no exact preset')) for p in revisions if p not in covered])

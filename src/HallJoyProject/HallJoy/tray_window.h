@@ -1,8 +1,12 @@
 #pragma once
+#include "ui_language.h"
 #include <windows.h>
 #include <shellapi.h>
 #include "main_keyboard_input.h"
 #include <cstdint>
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_windows_host.h"
+#endif
 
 namespace halljoy::tray {
 inline UINT ShowMessage() { static const UINT message = RegisterWindowMessageW(L"HallJoy.ShowMainWindow.v1"); return message; }
@@ -60,15 +64,15 @@ struct MenuState {
 inline HMENU CreateMenu(const MenuState& state) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return nullptr;
-    AppendMenuW(menu, MF_STRING, static_cast<UINT>(Action::Open), L"Open HallJoy");
+    AppendMenuW(menu, MF_STRING, static_cast<UINT>(Action::Open), UiText(L"Open HallJoy"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (state.engineEnabled ? MF_ENABLED : MF_GRAYED),
         static_cast<UINT>(state.paused ? Action::Resume : Action::Pause), state.engineText);
     AppendMenuW(menu, MF_STRING,
         static_cast<UINT>(state.overlayRunning ? Action::StopOverlay : Action::StartOverlay),
-        state.overlayRunning ? L"Stop Input Overlay" : L"Start Input Overlay");
+        state.overlayRunning ? UiText(L"Stop Input Overlay") : UiText(L"Start Input Overlay"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, static_cast<UINT>(Action::Exit), L"Exit");
+    AppendMenuW(menu, MF_STRING, static_cast<UINT>(Action::Exit), UiText(L"Exit"));
     SetMenuDefaultItem(menu, static_cast<UINT>(Action::Open), FALSE);
     return menu;
 }
@@ -83,44 +87,88 @@ public:
     Window& operator=(const Window&) = delete;
     void Attach(HWND window, HICON icon) { window_ = window; icon_ = icon; }
     void SetPaused(bool paused) {
+#if defined(HALLJOY_RUST_MAPPING)
+        if (Paused() == paused) return;
+        const bool update = windows_host::Apply(state_, windows_host::TrayEvent::Paused, paused) ==
+            windows_host::TrayAction::Modify;
+#else
         if (paused_ == paused) return;
         paused_ = paused;
+        const bool update = installed_;
+#endif
         if (paused && !pausedIcon_) pausedIcon_ = CreatePausedIcon(icon_);
-        if (installed_) {
+        if (update) {
             auto data = Data();
             if (!notify_(NIM_MODIFY, &data)) {
                 Remove();
-                if (hidden_ && !Add()) Restore();
+                if (Hidden() && !Add()) Restore();
             }
         }
     }
+#if defined(HALLJOY_RUST_MAPPING)
+    bool Hidden() const { return state_.hidden != 0; }
+    bool RestoreMaximized() const { return state_.maximized != 0; }
+#else
     bool Hidden() const { return hidden_; }
-    bool Hide() {
-        if (hidden_) return true;
+    bool RestoreMaximized() const { return maximized_; }
+#endif
+    bool Hide(bool restoreMaximized = false) {
+        if (Hidden()) return true;
         if (!Add()) return false;
         WINDOWPLACEMENT placement{ sizeof(placement) };
         GetWindowPlacement(window_, &placement);
-        maximized_ = IsZoomed(window_) ||
+        const bool maximized = restoreMaximized || IsZoomed(window_) ||
             (IsIconic(window_) && (placement.flags & WPF_RESTORETOMAXIMIZED));
+#if defined(HALLJOY_RUST_MAPPING)
+        windows_host::Apply(state_, windows_host::TrayEvent::Hide, maximized);
+#else
+        maximized_ = maximized;
         hidden_ = true;
+#endif
         ShowWindow(window_, SW_HIDE);
         return true;
     }
     void Restore() {
+#if defined(HALLJOY_RUST_MAPPING)
+        using windows_host::TrayAction;
+        const auto action = windows_host::Apply(state_, windows_host::TrayEvent::Restore,
+            !Hidden() && IsIconic(window_));
+        int show = SW_SHOW;
+        switch (action) {
+        case TrayAction::ShowMaximized: show = SW_SHOWMAXIMIZED; break;
+        case TrayAction::ShowNormal: show = SW_SHOWNORMAL; break;
+        case TrayAction::RestoreMinimized: show = SW_RESTORE; break;
+        default: break;
+        }
+        ShowWindow(window_, show);
+#else
         const bool wasHidden = hidden_;
         hidden_ = false;
         ShowWindow(window_, wasHidden ? (maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL) :
             (IsIconic(window_) ? SW_RESTORE : SW_SHOW));
+#endif
         Remove();
         SetForegroundWindow(window_);
     }
     void ShellRestarted() {
+#if defined(HALLJOY_RUST_MAPPING)
+        const bool readd = windows_host::Apply(state_, windows_host::TrayEvent::ShellRestarted) ==
+            windows_host::TrayAction::Add;
+#else
         installed_ = false;
-        if (hidden_ && !Add()) Restore();
+        const bool readd = hidden_;
+#endif
+        if (readd && !Add()) Restore();
     }
     void Remove() {
-        if (installed_) { auto data = Data(); notify_(NIM_DELETE, &data); }
+#if defined(HALLJOY_RUST_MAPPING)
+        const bool installed = windows_host::Apply(state_, windows_host::TrayEvent::Remove) ==
+            windows_host::TrayAction::Delete;
+#else
+        const bool installed = installed_;
         installed_ = false;
+#endif
+        if (installed) { auto data = Data(); notify_(NIM_DELETE, &data); }
     }
     // Explicit Exit bypasses the close-to-tray preference in the main window.
     Action ContextMenu(const MenuState& state) {
@@ -140,27 +188,43 @@ public:
         return static_cast<Action>(action);
     }
 private:
+    bool Paused() const {
+#if defined(HALLJOY_RUST_MAPPING)
+        return state_.paused != 0;
+#else
+        return paused_;
+#endif
+    }
     NOTIFYICONDATAW Data() const {
         NOTIFYICONDATAW data{}; data.cbSize = sizeof(data);
         data.hWnd = window_; data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.uCallbackMessage = Callback; data.hIcon = paused_ && pausedIcon_ ? pausedIcon_ : icon_;
-        lstrcpynW(data.szTip, paused_ ? L"HallJoy - Paused" : L"HallJoy", ARRAYSIZE(data.szTip));
+        data.uCallbackMessage = Callback; data.hIcon = Paused() && pausedIcon_ ? pausedIcon_ : icon_;
+        lstrcpynW(data.szTip, Paused() ? UiText(L"HallJoy - Paused") : L"HallJoy", ARRAYSIZE(data.szTip));
         return data;
     }
     bool Add() {
         auto data = Data();
-        installed_ = notify_(NIM_ADD, &data) != FALSE;
+        const bool installed = notify_(NIM_ADD, &data) != FALSE;
+#if defined(HALLJOY_RUST_MAPPING)
+        windows_host::Apply(state_, windows_host::TrayEvent::IconAdded, installed);
+#else
+        installed_ = installed;
+#endif
         // Keep legacy callbacks intentionally: coordinates are queried on demand,
         // and WM_LBUTTONUP/WM_RBUTTONUP work without v4 packing differences.
-        return installed_;
+        return installed;
     }
     HWND window_ = nullptr;
     HICON icon_ = nullptr;
     HICON pausedIcon_ = nullptr;
     Notify notify_;
+#if defined(HALLJOY_RUST_MAPPING)
+    windows_host::TrayState state_{};
+#else
     bool hidden_ = false, installed_ = false, maximized_ = false;
     bool paused_ = false;
+#endif
 };
 
 inline bool ShowExisting() {

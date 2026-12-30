@@ -36,6 +36,13 @@
 #include <ViGEm/Client.h>
 
 #include "backend.h"
+#ifndef HALLJOY_DISABLE_MIDI
+#include "midi_output.h"
+#endif
+#include "analog_observation_snapshot.h"
+#include "output_startup_policy.h"
+#include "runtime_supervisor.h"
+#include "support_log.h"
 #include "alumix104_backend.h"
 #include "native_layout_devices.h"
 #include "analog_key_codes.h"
@@ -47,8 +54,16 @@
 #include "diagnostic_rate_limit.h"
 #include "stability_trace.h"
 #include "mouse_bind_codes.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_mouse_wheel.h"
+#include "halljoy_physical_binding.h"
+#endif
 #include "backend_curve.h"
 #include "configured_xusb_builder.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "rust_mapping_runtime.h"
+#include "halljoy_mouse_speed.h"
+#endif
 #include "provider_v2_controller_shadow.h"
 #include "provider_v2_qualification_model.h"
 #include "xusb_output_adapter.h"
@@ -80,6 +95,11 @@ static std::atomic<bool> g_virtualPadsEnabled{ true };
 static std::atomic<bool> g_runtimeAdmission{ true };
 
 static std::array<XUSB_REPORT, kMaxVirtualPads> g_reports{};
+#if defined(HALLJOY_RUST_MAPPING)
+static_assert(kMaxVirtualPads == 4 && sizeof(XUSB_REPORT) == 12);
+extern "C" unsigned halljoy_output_count_v1(unsigned, unsigned);
+extern "C" unsigned halljoy_output_changed_v1(unsigned, const XUSB_REPORT*, const XUSB_REPORT*, const uint8_t*);
+#endif
 static std::array<XUSB_REPORT, kMaxVirtualPads> g_lastSentReports{};
 static std::array<LONGLONG, kMaxVirtualPads> g_lastSentQpc{};
 static std::array<uint8_t, kMaxVirtualPads> g_lastSentValid{};
@@ -100,18 +120,35 @@ static SRWLOCK g_lastReportLock = SRWLOCK_INIT;
 static std::array<XUSB_REPORT, kMaxVirtualPads> g_lastReport{};
 static std::array<std::atomic<SHORT>, kMaxVirtualPads> g_lastRX{};
 
+#if defined(HALLJOY_RUST_MAPPING)
+extern "C" void halljoy_preview_set_window_v1(HWND);
+extern "C" void halljoy_preview_ack_v1();
+extern "C" void halljoy_preview_notify_v1(UINT);
+#endif
+
 static void PublishLastReport(int padIndex, const XUSB_REPORT& report)
 {
     const size_t index = static_cast<size_t>(padIndex);
     g_lastRX[index].store(report.sThumbRX, std::memory_order_release);
     if (TryAcquireSRWLockExclusive(&g_lastReportLock))
     {
+#if defined(HALLJOY_RUST_MAPPING)
+        const bool changed = std::memcmp(&g_lastReport[index], &report, sizeof(report)) != 0;
+#endif
         g_lastReport[index] = report;
         ReleaseSRWLockExclusive(&g_lastReportLock);
+#if defined(HALLJOY_RUST_MAPPING)
+        if (changed) halljoy_preview_notify_v1(WM_APP_ANALOG_PREVIEW_READY);
+#endif
     }
 }
 
 #if defined(HALLJOY_ANALOG_SIMULATOR)
+void Backend_TestPublishGamepadTesterReport(const XUSB_REPORT& report)
+{
+    PublishLastReport(0, report);
+}
+
 static void TraceSimulatorPipelineReport(const XUSB_REPORT& report)
 {
     using halljoy::analog_simulator::Phase;
@@ -162,16 +199,29 @@ static void TraceSimulatorPipelineReport(const XUSB_REPORT& report)
 #endif
 
 // ---- UI snapshot ----
-static std::array<std::atomic<uint16_t>, halljoy::keycode::kCount> g_uiAnalogM{};
-static std::array<std::atomic<uint16_t>, halljoy::keycode::kCount> g_uiRawM{};
+static std::array<std::atomic<float>, halljoy::keycode::kCount> g_uiAnalogM{};
+static std::array<std::atomic<float>, halljoy::keycode::kCount> g_uiRawM{};
+static std::atomic<float> g_uiDeepestKeyRawM{0.0f};
 static std::array<std::atomic<uint64_t>, halljoy::keycode::kMaskChunkCount> g_uiDirty{};
+
+static void ObserveKeyboardPreviewDepth(uint16_t hid, float raw, float& deepest) noexcept
+{
+    if (raw > deepest && !MouseBind_IsPseudoHid(hid))
+        deepest = raw;
+}
 static std::atomic<HWND> g_previewWindow{nullptr};
 static std::atomic<bool> g_previewPending{false};
 void BackendUI_SetPreviewWindow(HWND window) noexcept {
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_preview_set_window_v1(window);
+#endif
     g_previewWindow.store(window,std::memory_order_release);
     if(!window)g_previewPending.store(false,std::memory_order_release);
 }
 void BackendUI_AcknowledgePreview() noexcept {
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_preview_ack_v1();
+#endif
     g_previewPending.store(false,std::memory_order_release);
 }
 static void NotifyOnboardPreview() noexcept {
@@ -199,10 +249,12 @@ static std::mutex g_trackingMutex;
 static std::bitset<halljoy::keycode::kCount> g_mainTracking, g_overlayTracking;
 static std::atomic<std::shared_ptr<const TrackedKeys>> g_trackingSnapshot{nullptr};
 
-// bind-capture state (layout editor)
+// The compatibility host predates the shared Rust capture latch.
+#if !defined(HALLJOY_RUST_MAPPING)
 static std::atomic<bool>         g_bindCaptureEnabled{ false };
 static std::atomic<uint32_t>     g_bindCapturedPacked{ 0 }; // low16=hid, high16=rawMilli
 static std::atomic<bool>         g_bindHadDown{ false };
+#endif
 
 // ---- status / reconnect ----
 static std::atomic<bool>         g_vigemOk{ false };
@@ -270,30 +322,55 @@ static constexpr UINT            kMadlionsSnapshotPeriodMs = 0;
 static constexpr bool            kPreferFullBufferSnapshot = false;
 static constexpr UINT            kMadlionsSnapshotPeriodMs = 0;
 #endif
-static POINT                     g_mouseLastPos{};
-static bool                      g_mouseHasLastPos = false;
-static std::atomic<bool>         g_mouseSawRawInput{ false };
-static float                     g_mouseFilteredX = 0.0f;
-static float                     g_mouseFilteredY = 0.0f;
-static double                    g_mouseTargetX = 0.0;   // integrated mouse displacement (virtual cursor)
-static double                    g_mouseTargetY = 0.0;
-static double                    g_mouseFollowerX = 0.0; // virtual "stick-controlled" anchor
-static double                    g_mouseFollowerY = 0.0;
-static ULONGLONG                 g_mouseLastTickMs = 0;
+static bool                      g_mouseSamplingActive = false;
+static std::atomic<bool> g_mouseMotionResetRequested{false};
+static std::uint8_t g_mouseSamplingTarget = 0;
 static std::atomic<int>          g_mouseRawAccumDx{ 0 };
 static std::atomic<int>          g_mouseRawAccumDy{ 0 };
 static std::atomic<uint8_t>      g_mouseBindButtons[5]{};
+#if !defined(HALLJOY_RUST_MAPPING)
 static std::atomic<ULONGLONG>    g_mouseWheelPulseUpUntilMs{ 0 };
 static std::atomic<ULONGLONG>    g_mouseWheelPulseDownUntilMs{ 0 };
-static std::atomic<uint8_t>      g_mouseDbgEnabled{ 0 };
-static std::atomic<uint8_t>      g_mouseDbgUsingRaw{ 0 };
-static std::atomic<int>          g_mouseDbgTargetX10{ 0 };
-static std::atomic<int>          g_mouseDbgTargetY10{ 0 };
-static std::atomic<int>          g_mouseDbgFollowerX10{ 0 };
-static std::atomic<int>          g_mouseDbgFollowerY10{ 0 };
-static std::atomic<int>          g_mouseDbgOutX1000{ 0 };
-static std::atomic<int>          g_mouseDbgOutY1000{ 0 };
-static std::atomic<int>          g_mouseDbgRadius1000{ 1000 };
+#endif
+
+static void ResetMouseBindWheel() noexcept
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_mouse_wheel_reset_v1();
+#else
+    g_mouseWheelPulseUpUntilMs.store(0, std::memory_order_relaxed);
+    g_mouseWheelPulseDownUntilMs.store(0, std::memory_order_relaxed);
+#endif
+}
+static std::atomic<BackendMouseStickDebug> g_mousePreview{};
+
+#if defined(HALLJOY_RUST_MAPPING)
+static std::atomic<bool> g_mousePreviewVisible{false};
+static std::unique_ptr<HallJoyMouseSpeed, decltype(&halljoy_mouse_speed_destroy_v1)>
+    g_mouseSpeed(nullptr, halljoy_mouse_speed_destroy_v1);
+#endif
+
+void BackendUI_SetMousePreviewVisible(bool visible) noexcept
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    g_mousePreviewVisible.store(visible, std::memory_order_relaxed);
+#else
+    (void)visible;
+#endif
+}
+
+static void PublishMouseVisual(BackendMouseStickDebug sample)
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    if (!g_mousePreviewVisible.load(std::memory_order_relaxed)) return;
+    const auto previous = g_mousePreview.load(std::memory_order_relaxed);
+    if (previous == sample) return;
+    g_mousePreview.store(sample, std::memory_order_relaxed);
+    halljoy_preview_notify_v1(WM_APP_ANALOG_PREVIEW_READY);
+#else
+    (void)sample;
+#endif
+}
 static std::atomic<bool>         g_wootingReady{ false };
 static std::atomic<bool>         g_wootingSdkFaulted{ false };
 static std::atomic<uint32_t>     g_wootingOptionalFaultCount{ 0 };
@@ -665,7 +742,7 @@ static void SparkMissedHid_Tick(ULONGLONG nowMs)
     for (uint16_t hid = 1; hid < 256; ++hid)
     {
         SparkMissedHidWatch& w = g_sparkMissedHidWatch[hid];
-        const uint16_t cur = g_sparkAnalogMilli[hid].load(std::memory_order_relaxed);
+        const auto cur = static_cast<std::uint16_t>(g_sparkAnalogDepth[hid].load(std::memory_order_relaxed) * 1000.0f + 0.5f);
         const bool physDown = g_physicalDown[hid].load(std::memory_order_relaxed) != 0;
 
         if (cur < kSparkMissedHidReleaseThresholdMilli)
@@ -1199,6 +1276,35 @@ static halljoy::vigem_output::XusbReportV1 ToOutputReport(
     return converted;
 }
 
+#if defined(HALLJOY_RUST_MAPPING)
+static void SparkSu75ObserveOutput() noexcept
+{
+    const auto status = g_vigemOutputRuntime.GetStatus();
+    const auto heartbeatAge = status.heartbeatTickMs ? GetTickCount64() - status.heartbeatTickMs : 0;
+    char line[350]{};
+    sprintf_s(line, "evidence.su75.output state=%u enabled=%u ready=%u pads=%u generation=%llu applied_seq=%llu checkpoint=%llu error=%u outcome=%u restarts=%llu rebuilds=%llu heartbeat_age_ms=%llu",
+        unsigned(status.state), unsigned(status.desiredEnabled), unsigned(status.ready),
+        status.desiredPadCount, status.activeGeneration, status.appliedPublicationSequence,
+        status.diagnosticCheckpoint, status.lastError, unsigned(status.lastOutcome),
+        status.restartCount, status.sessionRebuildCount, heartbeatAge);
+    SupportLog_Evidence(line, false);
+    const auto now = GetTickCount64();
+    const auto token = g_sparkModelToken.load();
+    const bool usesRemapping = halljoy::native_layout::UsesRemapping(token);
+    auto boundDepth = [&](const SparkSu75MovementKey& key) -> int {
+        const auto index = std::size_t(key.row) * kSparkColsPerRow + key.column;
+        const auto hid = usesRemapping ? g_sparkRowColToHid[index].load() : key.factoryHid;
+        return InputTrace_IsBound(hid) && SparkRowFresh(key.row, now, kSparkMaxRows)
+            ? static_cast<int>(std::lround(g_sparkPhysicalDepth[index].load() * 1000.0f)) : -1;
+    };
+    sprintf_s(line, "evidence.su75.depth w=%d a=%d s=%d d=%d unit=permille route_ok=%u route_fail=%u",
+        boundDepth(kSparkSu75Movement[0]), boundDepth(kSparkSu75Movement[1]),
+        boundDepth(kSparkSu75Movement[2]), boundDepth(kSparkSu75Movement[3]),
+        g_sparkRouteOkSeq.load(), g_sparkRouteFailSeq.load());
+    SupportLog_Evidence(line, false);
+}
+#endif
+
 static VIGEM_ERROR OutputStatusError(
     const halljoy::vigem_output::OutputRuntimeStatus& status) noexcept
 {
@@ -1288,6 +1394,16 @@ bool Backend_EnsureOutputRuntimeHealthy()
         return false;
 
     auto status = g_vigemOutputRuntime.GetStatus();
+    if (status.state == halljoy::vigem_output::OutputRuntimeState::Stopped && status.restartSafe) {
+        static ULONGLONG nextStartMs = 0;
+        const auto now = GetTickCount64();
+        if (now < nextStartMs) return false;
+        nextStartMs = now + 1000;
+        // A missing gamepad driver may have failed before the input/MIDI runtime
+        // started. Keep its retry local rather than tearing down working MIDI.
+        if (!VigemOutput_Start()) return false;
+        status = g_vigemOutputRuntime.GetStatus();
+    }
     if (status.state == halljoy::vigem_output::OutputRuntimeState::Faulted ||
         !status.restartSafe)
     {
@@ -1365,6 +1481,10 @@ bool Backend_EnsureOutputRuntimeHealthy()
 // Cache every supported ordinary or extended key code once per tick.
 struct HidCache
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    HallJoyMouseWheelSample mouseWheel{};
+    bool hasMouseWheel = false;
+#endif
     std::array<float, halljoy::keycode::kCount> raw{};
     std::array<float, halljoy::keycode::kCount> filtered{};
     std::array<NativeAnalogReadResult, halljoy::keycode::kCount> native{};
@@ -1425,8 +1545,37 @@ static void ResetPersistentFilteredCache()
     g_persistentCurveCacheMisses = 0;
 }
 
-static float ReadMouseBindRaw01(uint16_t hidKeycode)
+#if defined(HALLJOY_RUST_MAPPING)
+static LONGLONG BackendQpcNow();
+static uint64_t BackendQpcTimestampUs(LONGLONG now);
+
+static const HallJoyMouseWheelSample& ReadMouseWheel(HidCache& cache)
 {
+    if (!cache.hasMouseWheel) {
+        cache.mouseWheel = halljoy_mouse_wheel_sample_v2(BackendQpcTimestampUs(BackendQpcNow()),
+            Settings_GetMouseWheelDecay());
+        cache.hasMouseWheel = true;
+    }
+    return cache.mouseWheel;
+}
+
+static float ReadMouseWheelPreview(uint16_t hid, HidCache& cache, unsigned analogDirections)
+{
+    const auto& wheel = ReadMouseWheel(cache);
+    const unsigned index = hid == kMouseBindHidWheelDown ? 1u : 0u;
+    if (analogDirections & kAnalogWheelPaired) return wheel.pairedAnalog[index];
+    return (analogDirections & (1u << index)) ? wheel.analog[index] : wheel.digital[index];
+}
+#endif
+
+static float ReadMouseBindRaw01(uint16_t hidKeycode, HidCache& cache)
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    if (MouseBind_IsWheelHid(hidKeycode))
+        return ReadMouseWheel(cache).digital[hidKeycode == kMouseBindHidWheelDown];
+#else
+    (void)cache;
+#endif
     switch (hidKeycode)
     {
     case kMouseBindHidLButton: return g_mouseBindButtons[0].load(std::memory_order_relaxed) ? 1.0f : 0.0f;
@@ -1434,6 +1583,7 @@ static float ReadMouseBindRaw01(uint16_t hidKeycode)
     case kMouseBindHidMButton: return g_mouseBindButtons[2].load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     case kMouseBindHidX1: return g_mouseBindButtons[3].load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     case kMouseBindHidX2: return g_mouseBindButtons[4].load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+#if !defined(HALLJOY_RUST_MAPPING)
     case kMouseBindHidWheelUp:
     {
         ULONGLONG now = GetTickCount64();
@@ -1446,6 +1596,7 @@ static float ReadMouseBindRaw01(uint16_t hidKeycode)
         ULONGLONG until = g_mouseWheelPulseDownUntilMs.load(std::memory_order_relaxed);
         return (now < until) ? 1.0f : 0.0f;
     }
+#endif
     default:
         return 0.0f;
     }
@@ -1465,7 +1616,7 @@ static const NativeAnalogReadResult& ReadNativeCached(
         else
 #endif
         cache.native[hidKeycode] =
-            NativeAnalogBackends_ReadMilli(hidKeycode);
+            NativeAnalogBackends_ReadDepth(hidKeycode);
         cache.hasNative.set(hidKeycode);
     }
     return cache.native[hidKeycode];
@@ -1475,7 +1626,7 @@ static float ReadRaw01Cached(uint16_t hidKeycode, HidCache& cache)
 {
     if (hidKeycode == 0) return 0.0f;
     if (MouseBind_IsPseudoHid(hidKeycode))
-        return ReadMouseBindRaw01(hidKeycode);
+        return ReadMouseBindRaw01(hidKeycode, cache);
     if (!halljoy::keycode::IsSupported(hidKeycode))
         return 0.0f;
 
@@ -1491,7 +1642,7 @@ static float ReadRaw01Cached(uint16_t hidKeycode, HidCache& cache)
 #if defined(HALLJOY_ANALOG_SIMULATOR)
     if (cache.isolatedSynthetic.test(hidKeycode)) {
         cache.raw[hidKeycode] = native.owned
-            ? std::clamp(static_cast<float>(native.milli) / 1000.0f, 0.0f, 1.0f)
+            ? native.depth
             : 0.0f;
         cache.hasRaw.set(hidKeycode);
         return cache.raw[hidKeycode];
@@ -1582,7 +1733,7 @@ static float ReadRaw01Cached(uint16_t hidKeycode, HidCache& cache)
 
     const auto nativeSource = halljoy::provider_v2_shadow::AnalogSourceStateV1{
         native.connected, native.owned, native.owned,
-        static_cast<float>(native.milli) / 1000.0f };
+        native.depth };
     const auto providerSource = halljoy::provider_v2_shadow::AnalogSourceStateV1{
         providerAvailable, providerOwned, providerAvailable, providerValue };
     auto arbitration = halljoy::provider_v2_shadow::Arbitrate({ hidKeycode,
@@ -1647,7 +1798,7 @@ static float ReadProviderV2ShadowRaw01Cached(uint16_t hidKeycode,
         ReadNativeCached(hidKeycode, qualifiedCache);
 #if defined(HALLJOY_ANALOG_SIMULATOR)
     if (qualifiedCache.isolatedSynthetic.test(hidKeycode)) {
-        shadow.raw[hidKeycode] = static_cast<float>(native.milli) / 1000.0f;
+        shadow.raw[hidKeycode] = native.depth;
         shadow.hasRaw.set(hidKeycode);
         return shadow.raw[hidKeycode];
     }
@@ -1679,7 +1830,7 @@ static float ReadProviderV2ShadowRaw01Cached(uint16_t hidKeycode,
     // across native and UAP sources; native extended keys remain authoritative.
     const float value = halljoy::provider_v2_shadow::MergeWithNative(
         hidKeycode, native.owned,
-        static_cast<float>(native.milli) / 1000.0f,
+        native.depth,
         compatibilityOwned, compatibilityValue);
     shadow.raw[hidKeycode] = value;
     shadow.hasRaw.set(hidKeycode);
@@ -1737,262 +1888,52 @@ static std::array<halljoy::configured_xusb::BuilderState,
 static std::array<halljoy::configured_xusb::BuilderState,
     kMaxVirtualPads> g_providerV2ShadowReportBuilderState{};
 
-static float MouseErrorToAxis(double err, float radius, float aggressiveness)
+static void ResetMouseMotion() noexcept
 {
-    if (radius <= 0.0001f) return 0.0f;
-    double n = err / (double)radius;
-    n *= (double)std::clamp(aggressiveness, 0.2f, 3.0f);
-    // tanh gives smooth response around center with soft saturation on large offsets.
-    float out = (float)std::tanh(n);
-    if (std::fabs(out) < 0.0025f)
-        out = 0.0f;
-    return std::clamp(out, -1.0f, 1.0f);
+    g_mouseSamplingActive = false;
+    g_mouseRawAccumDx.store(0, std::memory_order_relaxed);
+    g_mouseRawAccumDy.store(0, std::memory_order_relaxed);
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_mouse_speed_reset_v1(g_mouseSpeed.get());
+#endif
+    PublishMouseVisual({});
 }
 
-static void ApplyMouseCardinalAssist(float& x, float& y)
-{
-    float ax = std::fabs(x);
-    float ay = std::fabs(y);
-    float major = std::max(ax, ay);
-    float minor = std::min(ax, ay);
-    if (major < 0.22f || minor <= 0.0001f)
-        return;
-
-    // Keep diagonals available near center, but on strong flicks prefer
-    // cardinal directions (X/Y) and suppress the weak orthogonal axis.
-    float edge = std::clamp((major - 0.35f) / 0.65f, 0.0f, 1.0f);
-    float dominance = std::clamp((major - minor) / (major + 0.0001f), 0.0f, 1.0f);
-    float strength = edge * dominance;
-
-    // Near full tilt with clearly dominant axis: aggressively kill minor axis.
-    if (major > 0.90f && minor < 0.24f)
-        strength = std::max(strength, 0.95f);
-
-    float minorScale = std::clamp(1.0f - 0.92f * strength, 0.04f, 1.0f);
-    if (ax >= ay)
-        y *= minorScale;
-    else
-        x *= minorScale;
-}
-
-static void AlignMouseOutputDirection(float targetX, float targetY, float& outX, float& outY)
-{
-    float tMajor = std::max(std::fabs(targetX), std::fabs(targetY));
-    float oMajor = std::max(std::fabs(outX), std::fabs(outY));
-    if (tMajor < 0.0001f || oMajor < 0.0001f)
-        return;
-
-    float tx = targetX / tMajor;
-    float ty = targetY / tMajor;
-    float ox = outX / oMajor;
-    float oy = outY / oMajor;
-
-    float edge = std::clamp((tMajor - 0.30f) / 0.70f, 0.0f, 1.0f);
-    if (edge <= 0.0f)
-        return;
-
-    // Bias filtered output direction toward live target direction on strong motion.
-    float mix = 0.18f + 0.62f * edge;
-    float nx = ox + (tx - ox) * mix;
-    float ny = oy + (ty - oy) * mix;
-    float nMajor = std::max(std::fabs(nx), std::fabs(ny));
-    if (nMajor <= 0.0001f)
-        return;
-
-    outX = (nx / nMajor) * oMajor;
-    outY = (ny / nMajor) * oMajor;
-}
-
-static bool ReadMouseStickSample(float& outX, float& outY)
+static bool ReadMouseStickSample(bool enabled, std::uint8_t target, float& outX, float& outY)
 {
     outX = 0.0f;
     outY = 0.0f;
-
-    if (!Settings_GetMouseToStickEnabled())
+    if (g_mouseMotionResetRequested.exchange(false, std::memory_order_acq_rel) ||
+        (g_mouseSamplingActive && g_mouseSamplingTarget != target))
+        ResetMouseMotion();
+    g_mouseSamplingTarget = target;
+    if (!enabled)
     {
-        g_mouseHasLastPos = false;
-        g_mouseSawRawInput.store(false, std::memory_order_relaxed);
-        g_mouseFilteredX = 0.0f;
-        g_mouseFilteredY = 0.0f;
-        g_mouseTargetX = 0.0;
-        g_mouseTargetY = 0.0;
-        g_mouseFollowerX = 0.0;
-        g_mouseFollowerY = 0.0;
-        g_mouseLastTickMs = 0;
-        g_mouseRawAccumDx.store(0, std::memory_order_relaxed);
-        g_mouseRawAccumDy.store(0, std::memory_order_relaxed);
-        g_mouseDbgEnabled.store(0, std::memory_order_relaxed);
-        g_mouseDbgUsingRaw.store(0, std::memory_order_relaxed);
-        g_mouseDbgTargetX10.store(0, std::memory_order_relaxed);
-        g_mouseDbgTargetY10.store(0, std::memory_order_relaxed);
-        g_mouseDbgFollowerX10.store(0, std::memory_order_relaxed);
-        g_mouseDbgFollowerY10.store(0, std::memory_order_relaxed);
-        g_mouseDbgOutX1000.store(0, std::memory_order_relaxed);
-        g_mouseDbgOutY1000.store(0, std::memory_order_relaxed);
-        g_mouseDbgRadius1000.store(1000, std::memory_order_relaxed);
+        if (g_mouseSamplingActive) ResetMouseMotion();
+        PublishMouseVisual({});
         return false;
     }
 
-    ULONGLONG nowMs = GetTickCount64();
-
-    if (g_mouseLastTickMs == 0)
-        g_mouseLastTickMs = nowMs;
-
-    ULONGLONG dtRaw = (g_mouseLastTickMs > 0 && nowMs > g_mouseLastTickMs) ? (nowMs - g_mouseLastTickMs) : 1ull;
-    g_mouseLastTickMs = nowMs;
-    float dtMs = (float)std::clamp<ULONGLONG>(dtRaw, 1, 25);
-
-    int rawDx = g_mouseRawAccumDx.exchange(0, std::memory_order_acq_rel);
-    int rawDy = g_mouseRawAccumDy.exchange(0, std::memory_order_acq_rel);
-    if (rawDx != 0 || rawDy != 0)
-        g_mouseSawRawInput.store(true, std::memory_order_relaxed);
-
-    LONG dx = (LONG)rawDx;
-    LONG dy = (LONG)rawDy;
-
-    // Fallback to cursor delta only when raw input has not been seen yet.
-    if (!g_mouseSawRawInput.load(std::memory_order_relaxed))
-    {
-        POINT pt{};
-        if (GetCursorPos(&pt))
-        {
-            if (!g_mouseHasLastPos)
-            {
-                g_mouseLastPos = pt;
-                g_mouseHasLastPos = true;
-            }
-            else
-            {
-                dx = (LONG)(pt.x - g_mouseLastPos.x);
-                dy = (LONG)(pt.y - g_mouseLastPos.y);
-                g_mouseLastPos = pt;
-            }
-        }
-    }
-
-    const float sens = std::clamp(Settings_GetMouseToStickSensitivity(), 0.1f, 8.0f);
-    const float aggressiveness = std::clamp(Settings_GetMouseToStickAggressiveness(), 0.2f, 3.0f);
-    const float maxOffsetMul = std::clamp(Settings_GetMouseToStickMaxOffset(), 0.0f, 6.0f);
-    const float followSpeedMul = std::clamp(Settings_GetMouseToStickFollowSpeed(), 0.2f, 3.0f);
-
-    // Base mouse-space unit: how many raw counts are needed for "1.0" of virtual range.
-    const float baseRange = std::clamp(92.0f / sens, 10.0f, 260.0f);
-    // Slider-controlled max allowed virtual displacement from center.
-    const double offsetLimit = (double)baseRange * (double)maxOffsetMul;
-
-    auto smoothAxis = [dtMs](float current, float target) -> float
-    {
-        // Output smoothing is independent from offset and follower speed.
-        const float tauMs = 5.0f;
-        float alpha = 1.0f - std::exp(-dtMs / std::max(0.5f, tauMs));
-        float v = current + (target - current) * alpha;
-        if (std::fabs(v) < 0.0006f && std::fabs(target) < 0.0006f) v = 0.0f;
-        return std::clamp(v, -1.0f, 1.0f);
-    };
-
-    if (offsetLimit <= 0.0001)
-    {
-        // Max offset = 0 means disabled movement envelope.
-        g_mouseTargetX = 0.0;
-        g_mouseTargetY = 0.0;
-        g_mouseFollowerX = 0.0;
-        g_mouseFollowerY = 0.0;
-        g_mouseFilteredX = 0.0f;
-        g_mouseFilteredY = 0.0f;
-        outX = 0.0f;
-        outY = 0.0f;
-        g_mouseDbgEnabled.store(1, std::memory_order_relaxed);
-        g_mouseDbgUsingRaw.store(g_mouseSawRawInput.load(std::memory_order_relaxed) ? 1u : 0u, std::memory_order_relaxed);
-        g_mouseDbgTargetX10.store(0, std::memory_order_relaxed);
-        g_mouseDbgTargetY10.store(0, std::memory_order_relaxed);
-        g_mouseDbgFollowerX10.store(0, std::memory_order_relaxed);
-        g_mouseDbgFollowerY10.store(0, std::memory_order_relaxed);
-        g_mouseDbgOutX1000.store(0, std::memory_order_relaxed);
-        g_mouseDbgOutY1000.store(0, std::memory_order_relaxed);
-        g_mouseDbgRadius1000.store((int)std::lround((double)baseRange * 1000.0), std::memory_order_relaxed);
-        return false;
-    }
-
-    // In this model g_mouseTarget is the live offset between virtual cursor and
-    // virtual center ("zero point"), not an absolute world position.
-    // This prevents hard one-way lock at map borders.
-    // First, let center catch up (offset decays toward zero)...
-    const double invOffset = 1.0 / offsetLimit;
-    double errNormX = std::clamp(g_mouseTargetX * invOffset, -1.0, 1.0);
-    double errNormY = std::clamp(g_mouseTargetY * invOffset, -1.0, 1.0);
-
-    // Follow speed in normalized units per millisecond.
-    const float followNormPerMs = std::clamp(0.018f * followSpeedMul, 0.0015f, 0.12f);
-    auto moveTowardNorm2D = [dtMs, followNormPerMs](double& cx, double& cy, double tx, double ty)
-    {
-        double dxv = tx - cx;
-        double dyv = ty - cy;
-        double dist = std::sqrt(dxv * dxv + dyv * dyv);
-        double maxStep = (double)followNormPerMs * (double)dtMs;
-        if (dist <= 0.000001 || maxStep <= 0.0)
-            return;
-        if (dist <= maxStep)
-        {
-            cx = tx;
-            cy = ty;
-            return;
-        }
-        double s = maxStep / dist;
-        cx += dxv * s;
-        cy += dyv * s;
-    };
-    moveTowardNorm2D(errNormX, errNormY, 0.0, 0.0);
-
-    // ...then apply this tick mouse movement.
-    errNormX += (double)dx * invOffset;
-    errNormY += (double)(-dy) * invOffset; // Y up like stick
-
-    // Limit only the offset (difference), not absolute motion space.
-    errNormX = std::clamp(errNormX, -1.0, 1.0);
-    errNormY = std::clamp(errNormY, -1.0, 1.0);
-    g_mouseTargetX = errNormX * offsetLimit;
-    g_mouseTargetY = errNormY * offsetLimit;
-
-    // Follower stays at center in this representation; offset itself is the error.
-    g_mouseFollowerX = 0.0;
-    g_mouseFollowerY = 0.0;
-
-    // Snap tiny residuals to zero when fully idle.
-    if (rawDx == 0 && rawDy == 0 && std::fabs(errNormX) < 0.003 && std::fabs(errNormY) < 0.003)
-    {
-        g_mouseTargetX = 0.0;
-        g_mouseTargetY = 0.0;
-        errNormX = 0.0;
-        errNormY = 0.0;
-    }
-
-    float targetX = MouseErrorToAxis(errNormX, 1.0f, aggressiveness);
-    float targetY = MouseErrorToAxis(errNormY, 1.0f, aggressiveness);
-    ApplyMouseCardinalAssist(targetX, targetY);
-
-    // 4) Smooth output and align its direction toward the live target direction.
-    g_mouseFilteredX = smoothAxis(g_mouseFilteredX, targetX);
-    g_mouseFilteredY = smoothAxis(g_mouseFilteredY, targetY);
-    ApplyMouseCardinalAssist(g_mouseFilteredX, g_mouseFilteredY);
-    AlignMouseOutputDirection(targetX, targetY, g_mouseFilteredX, g_mouseFilteredY);
-
-    // Square stick space (independent axes): do NOT renormalize to a circle.
-    // This keeps full X/Y output even when the other axis is slightly non-zero.
-    g_mouseFilteredX = std::clamp(g_mouseFilteredX, -1.0f, 1.0f);
-    g_mouseFilteredY = std::clamp(g_mouseFilteredY, -1.0f, 1.0f);
-
-    outX = g_mouseFilteredX;
-    outY = g_mouseFilteredY;
-    g_mouseDbgEnabled.store(1, std::memory_order_relaxed);
-    g_mouseDbgUsingRaw.store(g_mouseSawRawInput.load(std::memory_order_relaxed) ? 1u : 0u, std::memory_order_relaxed);
-    g_mouseDbgTargetX10.store((int)std::lround(std::clamp(g_mouseTargetX, -200000.0, 200000.0) * 10.0), std::memory_order_relaxed);
-    g_mouseDbgTargetY10.store((int)std::lround(std::clamp(g_mouseTargetY, -200000.0, 200000.0) * 10.0), std::memory_order_relaxed);
-    g_mouseDbgFollowerX10.store((int)std::lround(std::clamp(g_mouseFollowerX, -200000.0, 200000.0) * 10.0), std::memory_order_relaxed);
-    g_mouseDbgFollowerY10.store((int)std::lround(std::clamp(g_mouseFollowerY, -200000.0, 200000.0) * 10.0), std::memory_order_relaxed);
-    g_mouseDbgOutX1000.store((int)std::lround(std::clamp((double)outX, -1.0, 1.0) * 1000.0), std::memory_order_relaxed);
-    g_mouseDbgOutY1000.store((int)std::lround(std::clamp((double)outY, -1.0, 1.0) * 1000.0), std::memory_order_relaxed);
-    g_mouseDbgRadius1000.store((int)std::lround((double)offsetLimit * 1000.0), std::memory_order_relaxed);
-    return (std::fabs(outX) > 0.0001f || std::fabs(outY) > 0.0001f);
+#if defined(HALLJOY_RUST_MAPPING)
+    g_mouseSamplingActive = true;
+    const int rawDx = g_mouseRawAccumDx.exchange(0, std::memory_order_acq_rel);
+    const int rawDy = g_mouseRawAccumDy.exchange(0, std::memory_order_acq_rel);
+    if (!g_mouseSpeed) g_mouseSpeed.reset(halljoy_mouse_speed_new_v1());
+    using namespace std::chrono;
+    const auto now = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    const auto curve = Settings_GetMouseSpeedCurve();
+    float motion[3]{};
+    const auto stick = halljoy_mouse_speed_sample_v6(g_mouseSpeed.get(), static_cast<std::uint64_t>(now),
+        rawDx, rawDy, Settings_GetMouseToStickSensitivity(),
+        static_cast<std::uint32_t>(Settings_GetMouseSpeedSmoothingMs()),
+        static_cast<std::uint32_t>(Settings_GetMouseSpeedReturnMs()), Settings_GetMouseStickHold(), &curve, motion);
+    outX = stick.x;
+    outY = stick.y;
+    // The preview has at most a few hundred pixels per axis.
+    const auto milli = [](float value) { return std::round(value * 1000.0f) / 1000.0f; };
+    PublishMouseVisual({milli(outX), milli(outY), std::round(motion[0]), milli(motion[1]), milli(motion[2])});
+#endif
+    return outX != 0.0f || outY != 0.0f;
 }
 
 struct PadFramePair
@@ -2033,11 +1974,29 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
         if (value >= 0.5f)
             pair.providerDeepTravelFieldMask |= fieldMask;
     };
-    const auto readIntoInput = [&](std::uint16_t hid) {
+    // Realtime owner only (same ownership as report-builder state). Sparse writes
+    // into reusable rows: no full matrix clear/allocation per tick or TLS copies.
+    static std::array<std::array<float,halljoy::keycode::kCount>,25> qualifiedActions{},shadowActions{};
+    const auto readIntoInput = [&](std::uint16_t hid, unsigned action, [[maybe_unused]] bool pairedWheel = false) {
         if (halljoy::keycode::IsSupported(hid))
         {
             ReadFilteredPair(hid, cache, shadowTick,
                 &qualifiedInput.filtered[hid], &shadowInput.filtered[hid]);
+            float q=qualifiedInput.filtered[hid],s=shadowInput.filtered[hid];
+            const float raw=ReadRaw01Cached(hid,cache);
+            const float shadowRaw=shadowTick.eligible && !MouseBind_IsPseudoHid(hid)
+                ?ReadProviderV2ShadowRaw01Cached(hid,cache,shadowTick):raw;
+            if(!MouseBind_IsPseudoHid(hid))BackendCurve_ApplyBindingPair(hid,boundedPad,action,raw,shadowRaw,&q,&s);
+#if defined(HALLJOY_RUST_MAPPING)
+            if (MouseBind_IsWheelHid(hid) && action < 2 * kAxisCount + kTriggerCount) {
+                const auto& wheel = ReadMouseWheel(cache);
+                q = s = (pairedWheel ? wheel.pairedAnalog : wheel.analog)[hid == kMouseBindHidWheelDown];
+            }
+#endif
+            qualifiedActions[action][hid]=q;shadowActions[action][hid]=s;
+            qualifiedInput.actionFiltered[action]=qualifiedActions[action].data();
+            shadowInput.actionFiltered[action]=shadowActions[action].data();
+            qualifiedInput.buttonThresholds[hid]=shadowInput.buttonThresholds[hid]=BackendCurve_ButtonPressThresholdByHid(hid);
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
             if (hid && !MouseBind_IsPseudoHid(hid)) {
                 const bool block = Settings_GetBlockBoundKeys();
@@ -2049,20 +2008,26 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
         }
     };
 
+    unsigned pairedWheelAxes = 0;
+#if defined(HALLJOY_RUST_MAPPING)
+    pairedWheelAxes = Bindings_GetPairedWheelAxes(boundedPad);
+#endif
     for (std::size_t axis = 0; axis < kAxisCount; ++axis)
     {
+        const bool pairedWheel = (pairedWheelAxes & (1u << axis)) != 0;
         configuration.axes[axis] = Bindings_GetAxisForPad(
             boundedPad, static_cast<Axis>(axis));
         for (const std::uint16_t hid : configuration.axes[axis].minusHids)
-            readIntoInput(hid);
+            readIntoInput(hid, static_cast<unsigned>(axis) * 2, pairedWheel);
         for (const std::uint16_t hid : configuration.axes[axis].plusHids)
-            readIntoInput(hid);
+            readIntoInput(hid, static_cast<unsigned>(axis) * 2 + 1, pairedWheel);
     }
     for (std::size_t trigger = 0; trigger < kTriggerCount; ++trigger)
     {
-        configuration.triggers[trigger] = Bindings_GetTriggerForPad(
-            boundedPad, static_cast<::Trigger>(trigger));
-        readIntoInput(configuration.triggers[trigger]);
+        configuration.triggers[trigger] = Bindings_GetTriggerKeysForPad(
+            boundedPad, static_cast<::Trigger>(trigger), &configuration.triggerCompound[trigger]);
+        for (const std::uint16_t hid : configuration.triggers[trigger])
+            readIntoInput(hid, 8u + static_cast<unsigned>(trigger));
     }
     for (std::size_t button = 0; button < kButtonCount; ++button)
     {
@@ -2086,7 +2051,7 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
                 remaining &= remaining - 1u;
                 const std::size_t hid = chunk * 64u + bit;
                 if (hid < halljoy::keycode::kCount)
-                    readIntoInput(static_cast<std::uint16_t>(hid));
+                    readIntoInput(static_cast<std::uint16_t>(hid),10u+(unsigned)button);
             }
         }
     }
@@ -2094,48 +2059,52 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
     configuration.lastKeyPriority = lastKeyPriority;
     configuration.lastKeyPrioritySensitivity = lastKeyPrioritySensitivity;
 
-    for (std::size_t axis = 0; axis < kAxisCount; ++axis)
+    if (shadowTick.eligible)
     {
-        const auto& binding = configuration.axes[axis];
-        const std::uint32_t fieldMask = 1u << (3u + axis);
-        for (const std::uint16_t hid : binding.minusHids)
-            recordProviderKey(hid, fieldMask);
-        for (const std::uint16_t hid : binding.plusHids)
-            recordProviderKey(hid, fieldMask);
-    }
-    for (std::size_t trigger = 0; trigger < kTriggerCount; ++trigger)
-    {
-        recordProviderKey(configuration.triggers[trigger],
-            1u << (1u + trigger));
-    }
-    for (const auto& buttonMask : configuration.buttonMasks)
-    {
-        for (std::size_t chunk = 0; chunk < buttonMask.size(); ++chunk)
+        for (std::size_t axis = 0; axis < kAxisCount; ++axis)
         {
-            std::uint64_t remaining = buttonMask[chunk];
-            while (remaining != 0)
+            const auto& binding = configuration.axes[axis];
+            const std::uint32_t fieldMask = 1u << (3u + axis);
+            for (const std::uint16_t hid : binding.minusHids)
+                recordProviderKey(hid, fieldMask);
+            for (const std::uint16_t hid : binding.plusHids)
+                recordProviderKey(hid, fieldMask);
+        }
+        for (std::size_t trigger = 0; trigger < kTriggerCount; ++trigger)
+        {
+            for (const std::uint16_t hid : configuration.triggers[trigger])
+                recordProviderKey(hid, 1u << (1u + trigger));
+        }
+        for (const auto& buttonMask : configuration.buttonMasks)
+        {
+            for (std::size_t chunk = 0; chunk < buttonMask.size(); ++chunk)
             {
-                unsigned long bit = 0;
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-                _BitScanForward64(&bit, remaining);
-#else
-                while ((remaining & (std::uint64_t{ 1 } << bit)) == 0)
-                    ++bit;
-#endif
-                remaining &= remaining - 1u;
-                const std::size_t hid = chunk * 64u + bit;
-                if (hid < halljoy::keycode::kCount)
+                std::uint64_t remaining = buttonMask[chunk];
+                while (remaining != 0)
                 {
-                    recordProviderKey(static_cast<std::uint16_t>(hid),
-                        1u << 0);
+                    unsigned long bit = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+                    _BitScanForward64(&bit, remaining);
+#else
+                    while ((remaining & (std::uint64_t{ 1 } << bit)) == 0)
+                        ++bit;
+#endif
+                    remaining &= remaining - 1u;
+                    const std::size_t hid = chunk * 64u + bit;
+                    if (hid < halljoy::keycode::kCount)
+                    {
+                        recordProviderKey(static_cast<std::uint16_t>(hid),
+                            1u << 0);
+                    }
                 }
             }
         }
+
     }
 
-    if (boundedPad == 0 && mouseToStickEnabled)
+    if (boundedPad == 0)
     {
-        qualifiedInput.mouseEnabled = ReadMouseStickSample(
+        qualifiedInput.mouseEnabled = ReadMouseStickSample(mouseToStickEnabled, mouseTarget,
             qualifiedInput.mouseX, qualifiedInput.mouseY);
         qualifiedInput.mouseTarget = mouseTarget;
         shadowInput.mouseEnabled = qualifiedInput.mouseEnabled;
@@ -2145,22 +2114,22 @@ static PadFramePair BuildReportFramesForPad(int padIndex, HidCache& cache,
     }
 
     const std::size_t stateIndex = static_cast<std::size_t>(boundedPad);
-    if (!shadowTick.eligible)
-    {
-        g_providerV2ShadowReportBuilderState[stateIndex] =
-            g_qualifiedReportBuilderState[stateIndex];
-    }
-    pair.qualified = halljoy::configured_xusb::BuildReport(configuration,
-        qualifiedInput, g_qualifiedReportBuilderState[stateIndex]);
+#if defined(HALLJOY_RUST_MAPPING)
+    constexpr auto buildFrame = halljoy::rust_mapping_runtime::BuildReport;
+#else
+    constexpr auto buildFrame = halljoy::configured_xusb::BuildReport;
+#endif
+    pair.qualified = buildFrame(configuration, qualifiedInput,
+        g_qualifiedReportBuilderState[stateIndex]);
 #if defined(HALLJOY_INPUT_PATH_DIAGNOSTIC)
     halljoy::input_path::Add(Settings_GetBlockBoundKeys(), halljoy::input_path::BuiltFrames);
     if (halljoy::provider_v2_shadow::CompareFrames(pair.qualified, {}))
         halljoy::input_path::Add(Settings_GetBlockBoundKeys(), halljoy::input_path::ActiveFrames);
 #endif
-    pair.shadow = halljoy::configured_xusb::BuildReport(configuration,
-        shadowInput, g_providerV2ShadowReportBuilderState[stateIndex]);
     if (shadowTick.eligible)
     {
+        pair.shadow = buildFrame(configuration,
+            shadowInput, g_providerV2ShadowReportBuilderState[stateIndex]);
         const std::uint32_t shadowActive =
             halljoy::provider_v2_qualification::ActiveFieldMask(pair.shadow);
         pair.providerActiveFieldMask =
@@ -2712,6 +2681,12 @@ bool Backend_Init()
     }
     StabilityTrace_Write(L"INFO", L"backend", L"init.begin");
     DebugLog_Write(L"[backend.init] begin");
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!MidiOutput_Stop()) {
+        g_lastInitIssues.store(BackendInitIssue_Unknown, std::memory_order_release);
+        return false;
+    }
+#endif
     const bool previousOutputStopped = VigemOutput_Stop();
     if (!previousOutputStopped)
     {
@@ -2752,6 +2727,7 @@ bool Backend_Init()
     Sayo_ResetKeyState();
     g_sparkLastReconnectTryMs = 0;
     g_sayoLastReconnectTryMs = 0;
+    g_uiDeepestKeyRawM.store(0, std::memory_order_relaxed);
     g_tmTrackedMaxRawMilli.store(0, std::memory_order_relaxed);
     g_tmTrackedMaxOutMilli.store(0, std::memory_order_relaxed);
     g_tmFullBufferRet.store(0, std::memory_order_relaxed);
@@ -2766,30 +2742,10 @@ bool Backend_Init()
     g_zeroProbeStreak.store(0, std::memory_order_relaxed);
     g_autoRecoverTried.store(false, std::memory_order_relaxed);
     g_keycodeModeLocked.store(false, std::memory_order_relaxed);
-    g_mouseHasLastPos = false;
-    g_mouseSawRawInput.store(false, std::memory_order_relaxed);
-    g_mouseFilteredX = 0.0f;
-    g_mouseFilteredY = 0.0f;
-    g_mouseTargetX = 0.0;
-    g_mouseTargetY = 0.0;
-    g_mouseFollowerX = 0.0;
-    g_mouseFollowerY = 0.0;
-    g_mouseLastTickMs = 0;
-    g_mouseRawAccumDx.store(0, std::memory_order_relaxed);
-    g_mouseRawAccumDy.store(0, std::memory_order_relaxed);
-    g_mouseDbgEnabled.store(0, std::memory_order_relaxed);
-    g_mouseDbgUsingRaw.store(0, std::memory_order_relaxed);
-    g_mouseDbgTargetX10.store(0, std::memory_order_relaxed);
-    g_mouseDbgTargetY10.store(0, std::memory_order_relaxed);
-    g_mouseDbgFollowerX10.store(0, std::memory_order_relaxed);
-    g_mouseDbgFollowerY10.store(0, std::memory_order_relaxed);
-    g_mouseDbgOutX1000.store(0, std::memory_order_relaxed);
-    g_mouseDbgOutY1000.store(0, std::memory_order_relaxed);
-    g_mouseDbgRadius1000.store(1000, std::memory_order_relaxed);
+    ResetMouseMotion();
     for (auto& b : g_mouseBindButtons) b.store(0, std::memory_order_relaxed);
     for (auto& s : g_physicalDown) s.store(0, std::memory_order_relaxed);
-    g_mouseWheelPulseUpUntilMs.store(0, std::memory_order_relaxed);
-    g_mouseWheelPulseDownUntilMs.store(0, std::memory_order_relaxed);
+    ResetMouseBindWheel();
 
     uint32_t initIssues = BackendInitIssue_None;
     int wootingInit = WootingAnalogResult_NoPlugins;
@@ -2799,22 +2755,22 @@ bool Backend_Init()
     DebugLog_Write(L"[backend.init] native BeforeUap phase ready=%d", preUapReady ? 1 : 0);
     StabilityTrace_Write(preUapReady ? L"INFO" : L"WARN", L"backend", L"native_phase.start",
         L"phase=before_uap ready=%d", preUapReady ? 1 : 0);
-    // All protocol modules report capability presence through the common catalog.
-    // A validated native route keeps HallJoy usable when optional UAP is absent.
-    const bool nativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
 
 #if defined(HALLJOY_TITAN68_TURBO_DIAGNOSTIC) || defined(HALLJOY_ROG_AZOTH96HE_DIAGNOSTIC)
+    const bool diagnosticNativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
     // These images are bounded HID transport probes, not HallJoy gameplay.
     // Starting the UAP host or ViGEm can fail independently and must never
     // prevent the documented diagnostic transaction from reaching the keyboard.
     StabilityTrace_Write(L"INFO", L"backend", L"diagnostic.transport_only",
-        L"native_ready=%d uap=disabled vigem=disabled", nativeReady ? 1 : 0);
+        L"native_ready=%d uap=disabled vigem=disabled", diagnosticNativeReady ? 1 : 0);
     DebugLog_Write(L"[backend.init] transport-only diagnostic; UAP and ViGEm disabled");
     return preUapReady;
 #endif
 
-    DebugLog_Write(L"[backend.init] wooting_analog_initialise begin");
+    const bool nativeOnly = AnalogHostClient_NativeOnly();
+    if (!nativeOnly)
     {
+        DebugLog_Write(L"[backend.init] wooting_analog_initialise begin");
         halljoy::perf::Scope uapInit("backend.uap_initialise");
         wootingInit = wooting_analog_initialise();
     }
@@ -2822,7 +2778,7 @@ bool Backend_Init()
     // The SDK/plugin now run in an isolated child process. Reinstalling the
     // handler here remains a cheap integrity check for the HallJoy process.
     DebugLog_InstallCrashHandler();
-    if (wootingInit >= 0)
+    if (!nativeOnly && wootingInit >= 0)
     {
         g_wootingReady.store(true, std::memory_order_release);
         SetKeycodeModeWithLog(WootingAnalog_KeycodeType_HID, L"init", 0);
@@ -2841,7 +2797,7 @@ bool Backend_Init()
             DebugLog_Write(L"[backend.init] device snapshot skipped by config");
         }
     }
-    if (wootingInit < 0)
+    if (!nativeOnly && wootingInit < 0)
     {
         switch ((WootingAnalogResult)wootingInit)
         {
@@ -2861,6 +2817,8 @@ bool Backend_Init()
         }
     }
 
+    // A native worker can finish discovery while the isolated SDK is starting.
+    const bool nativeReady = NativeAnalogBackends_AnyProtocolDevicePresent();
     if (nativeReady)
     {
         // If a native HID path is up, Wooting SDK is optional.
@@ -2871,12 +2829,39 @@ bool Backend_Init()
             initIssues &= ~BackendInitIssue_Unknown;
     }
 
-    const auto vigemStart = halljoy::perf::Now();
-    const bool vigemStarted = initIssues == BackendInitIssue_None && VigemOutput_Start();
-    halljoy::perf::Span("backend.vigem_start", 0, vigemStart);
-    if (initIssues == BackendInitIssue_None && !vigemStarted)
+    if (nativeOnly)
+    {
+        SupportLog_Event("backend.native_only", 1);
+        halljoy::perf::Mark("backend.native_only");
+    }
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_SetLifecycleWake(&RuntimeSupervisor_NotifyOptionalOutputs);
+    halljoy::observation::wake.store(&RealtimeLoop_NotifyInputChanged,std::memory_order_release);
+    halljoy::observation::captureChanged.store(&AnalogHostClient_SetObservationCapture,std::memory_order_release);
+#endif
+    halljoy::outputs::StartupResult outputs{};
+    if (initIssues == BackendInitIssue_None) {
+        const auto startGamepad = [&] {
+            const auto began = halljoy::perf::Now();
+            const bool ready = VigemOutput_Start();
+            halljoy::perf::Span("backend.vigem_start", 0, began);
+            return ready;
+        };
+#ifdef HALLJOY_DISABLE_MIDI
+        outputs.admitted = outputs.gamepad = startGamepad();
+#else
+        outputs = halljoy::outputs::Start(halljoy::midi::NeedsAnalog(), startGamepad, [] { return MidiOutput_Start(); });
+        if (!outputs.gamepad && outputs.admitted)
+            SupportLog_Event("output.gamepad_unavailable", g_vigemLastErr.load(), SupportLog_Data(1));
+        if (outputs.admitted && !outputs.midi) SupportLog_Event("midi.start_failed", GetLastError());
+#endif
+    }
+    if (initIssues != BackendInitIssue_None)
+        SupportLog_Event("backend.uap_init_failed", initIssues, SupportLog_Protocol(static_cast<std::uint32_t>(wootingInit)));
+    if (initIssues == BackendInitIssue_None && !outputs.admitted)
     {
         const VIGEM_ERROR error = g_vigemLastErr.load(std::memory_order_acquire);
+        SupportLog_Event("backend.gamepad_init_failed", g_virtualPadCount.load(), SupportLog_Protocol(error));
         initIssues |= error == VIGEM_ERROR_BUS_NOT_FOUND
             ? BackendInitIssue_VigemBusMissing
             : BackendInitIssue_Unknown;
@@ -2919,7 +2904,11 @@ bool Backend_Init()
     StabilityTrace_Write(L"INFO", L"backend", L"init.ok",
         L"native_ready=%d uap_result=%d vigem_ok=%d pads=%d", nativeReady ? 1 : 0, wootingInit,
         g_vigemOk.load(std::memory_order_acquire) ? 1 : 0, g_virtualPadCount.load(std::memory_order_acquire));
-    DebugLog_Write(L"[backend.init] success");
+#ifdef HALLJOY_DISABLE_MIDI
+    DebugLog_Write(L"[backend.init] success gamepad_ready=%u", unsigned(outputs.gamepad));
+#else
+    DebugLog_Write(L"[backend.init] success gamepad_ready=%u midi_ready=%u", unsigned(outputs.gamepad), unsigned(outputs.midi));
+#endif
     return true;
 }
 
@@ -2934,6 +2923,9 @@ void Backend_SetRuntimeAdmission(bool admitted) noexcept
 {
     g_runtimeAdmission.store(admitted, std::memory_order_release);
     KeychronOnboard_SetAdmission(admitted);
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!admitted) MidiOutput_Panic();
+#endif
 }
 
 bool Backend_IsRuntimeAdmissionOpen() noexcept
@@ -2943,8 +2935,16 @@ bool Backend_IsRuntimeAdmissionOpen() noexcept
 
 bool Backend_Shutdown()
 {
+    g_uiDeepestKeyRawM.store(0, std::memory_order_relaxed);
     StabilityTrace_Write(L"INFO", L"backend", L"shutdown.begin");
     DebugLog_Write(L"[backend] shutdown");
+#ifndef HALLJOY_DISABLE_MIDI
+    if (!MidiOutput_Stop()) {
+        StabilityTrace_WriteCritical(L"ERROR", L"backend", L"shutdown.blocked",
+            L"component=midi-output dependent_cleanup_skipped=1");
+        return false;
+    }
+#endif
     // Pause also runs this shutdown. A K4 parked by pause stays parked so the
     // next resume reopens it without re-enumeration; process exit releases it
     // (AppShutdownNoThrow, after the engine owner stopped).
@@ -2963,30 +2963,10 @@ bool Backend_Shutdown()
     BackendLatencyTraceFlushDetailedSamples();
     g_wootingReady.store(false, std::memory_order_release);
     g_knownDeviceCount.store(0, std::memory_order_relaxed);
-    g_mouseHasLastPos = false;
-    g_mouseSawRawInput.store(false, std::memory_order_relaxed);
-    g_mouseFilteredX = 0.0f;
-    g_mouseFilteredY = 0.0f;
-    g_mouseTargetX = 0.0;
-    g_mouseTargetY = 0.0;
-    g_mouseFollowerX = 0.0;
-    g_mouseFollowerY = 0.0;
-    g_mouseLastTickMs = 0;
-    g_mouseRawAccumDx.store(0, std::memory_order_relaxed);
-    g_mouseRawAccumDy.store(0, std::memory_order_relaxed);
-    g_mouseDbgEnabled.store(0, std::memory_order_relaxed);
-    g_mouseDbgUsingRaw.store(0, std::memory_order_relaxed);
-    g_mouseDbgTargetX10.store(0, std::memory_order_relaxed);
-    g_mouseDbgTargetY10.store(0, std::memory_order_relaxed);
-    g_mouseDbgFollowerX10.store(0, std::memory_order_relaxed);
-    g_mouseDbgFollowerY10.store(0, std::memory_order_relaxed);
-    g_mouseDbgOutX1000.store(0, std::memory_order_relaxed);
-    g_mouseDbgOutY1000.store(0, std::memory_order_relaxed);
-    g_mouseDbgRadius1000.store(1000, std::memory_order_relaxed);
+    ResetMouseMotion();
     for (auto& b : g_mouseBindButtons) b.store(0, std::memory_order_relaxed);
     for (auto& s : g_physicalDown) s.store(0, std::memory_order_relaxed);
-    g_mouseWheelPulseUpUntilMs.store(0, std::memory_order_relaxed);
-    g_mouseWheelPulseDownUntilMs.store(0, std::memory_order_relaxed);
+    ResetMouseBindWheel();
     g_keycodeModeLocked.store(false, std::memory_order_relaxed);
     g_vigemResubmitRequested.store(false, std::memory_order_release);
     DebugLog_Write(L"[backend.shutdown] pre-UAP native stop begin");
@@ -3010,6 +2990,9 @@ bool Backend_Shutdown()
 
 void Backend_ResetPublishedStateAfterRealtimeFault() noexcept
 {
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_Panic();
+#endif
 #if defined(HALLJOY_TITAN68_TURBO_DIAGNOSTIC) || defined(HALLJOY_ROG_AZOTH96HE_DIAGNOSTIC)
     // The diagnostic is deliberately transport-only.  In particular, a
     // realtime fault must not cause its recovery path to create a ViGEm
@@ -3023,19 +3006,22 @@ void Backend_ResetPublishedStateAfterRealtimeFault() noexcept
         value.store(0, std::memory_order_release);
     for (auto& value : g_uiRawM)
         value.store(0, std::memory_order_release);
+    g_uiDeepestKeyRawM.store(0, std::memory_order_release);
     for (auto& dirty : g_uiDirty)
         dirty.store(UINT64_MAX, std::memory_order_release);
 
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_capture_reset_v1(0, 0);
+#else
     g_bindCapturedPacked.store(0, std::memory_order_release);
     g_bindHadDown.store(false, std::memory_order_release);
+#endif
     for (auto& state : g_physicalDown)
         state.store(0, std::memory_order_release);
     for (auto& button : g_mouseBindButtons)
         button.store(0, std::memory_order_release);
-    g_mouseWheelPulseUpUntilMs.store(0, std::memory_order_release);
-    g_mouseWheelPulseDownUntilMs.store(0, std::memory_order_release);
-    g_mouseRawAccumDx.store(0, std::memory_order_release);
-    g_mouseRawAccumDy.store(0, std::memory_order_release);
+    ResetMouseBindWheel();
+    ResetMouseMotion();
 
     const XUSB_REPORT neutral{};
     for (int i = 0; i < kMaxVirtualPads; ++i)
@@ -3066,17 +3052,14 @@ void Backend_ResetPublishedStateAfterRealtimeFault() noexcept
 
 static void Backend_ProfileTransition() noexcept
 {
+#ifndef HALLJOY_DISABLE_MIDI
+    MidiOutput_Panic();
+#endif
     ResetPersistentFilteredCache();
     g_qualifiedReportBuilderState = {};
     g_providerV2ShadowReportBuilderState = {};
-    g_mouseHasLastPos=false;
-    g_mouseFilteredX=g_mouseFilteredY=0.0f;
-    g_mouseTargetX=g_mouseTargetY=g_mouseFollowerX=g_mouseFollowerY=0.0;
-    g_mouseLastTickMs=0;
-    g_mouseRawAccumDx.store(0, std::memory_order_release);
-    g_mouseRawAccumDy.store(0, std::memory_order_release);
-    g_mouseWheelPulseUpUntilMs.store(0, std::memory_order_release);
-    g_mouseWheelPulseDownUntilMs.store(0, std::memory_order_release);
+    ResetMouseMotion();
+    ResetMouseBindWheel();
     const XUSB_REPORT neutral{};
     for (int i=0; i<kMaxVirtualPads; ++i) {
         g_reports[i]=neutral; g_lastSentValid[i]=0;
@@ -3106,35 +3089,76 @@ void Backend_Tick()
         // Monitor only: firmware owns mapping and gamepad output.
         static uint64_t seenFrame=~uint64_t{0},seenCurve=0;
         const auto frame=KeychronOnboard_MonitorGeneration(),curve=BackendCurve_GetGeneration();
+#ifndef HALLJOY_DISABLE_MIDI
+        const auto& midiSource = KeychronOnboard_GetNativeBackendDescriptor();
+        MidiOutput_Tick([](void* context, std::uint16_t hid) -> halljoy::midi::Input {
+            const auto& source = *static_cast<const NativeAnalogBackendDescriptor*>(context);
+            halljoy::midi::Input input{};
+            input.available = source.isConnected() && source.ownsHid(hid);
+            input.depth = source.getDepth(hid);
+            return input;
+        }, const_cast<NativeAnalogBackendDescriptor*>(&midiSource),
+        +[](void* context,halljoy::observation::Sink sink) {
+            const auto& source=*static_cast<const NativeAnalogBackendDescriptor*>(context);
+            if(source.isConnected() && source.getObservations) source.getObservations(sink);
+        });
+#endif
         if(frame==seenFrame && curve==seenCurve) return;
         seenFrame=frame;seenCurve=curve;
         const auto& source=KeychronOnboard_GetNativeBackendDescriptor();
-        halljoy::shortcuts::Analog([&](unsigned hid){return source.getMilli(static_cast<uint16_t>(hid));});
+        halljoy::shortcuts::Analog([&](unsigned hid){return source.getDepth(static_cast<uint16_t>(hid)) * 1000.0f;});
         const auto tracked=g_trackingSnapshot.load(std::memory_order_acquire);
         uint16_t maxRaw=0,maxOut=0;
+        float deepest=0.0f;
         bool previewChanged=false;
         if(tracked) for(int i=0;i<tracked->count;++i) {
             const auto hid=tracked->keys[i];
             if(!halljoy::keycode::IsSupported(hid)) continue;
-            const auto raw=source.getMilli(hid);
-            const auto filtered=static_cast<uint16_t>(std::clamp(
-                std::lround(BackendCurve_ApplyByHid(hid,raw/1000.f)*1000.f),0l,1000l));
-            g_uiRawM[hid].store(raw);maxRaw=std::max(maxRaw,raw);maxOut=std::max(maxOut,filtered);
-            if(g_uiAnalogM[hid].exchange(filtered)!=filtered) {
+            const auto raw=source.getDepth(hid);
+            const auto analog=BackendCurve_ApplyByHid(hid,raw);
+#if defined(HALLJOY_RUST_MAPPING)
+            if (g_uiRawM[hid].load(std::memory_order_relaxed) != raw) previewChanged = true;
+#endif
+            g_uiRawM[hid].store(raw);
+            maxRaw=std::max(maxRaw,static_cast<uint16_t>(raw*1000.0f+0.5f));
+            maxOut=std::max(maxOut,static_cast<uint16_t>(analog*1000.0f+0.5f));
+            ObserveKeyboardPreviewDepth(hid,raw,deepest);
+            if(g_uiAnalogM[hid].exchange(analog)!=analog) {
                 g_uiDirty[hid/64].fetch_or(1ULL<<(hid%64));previewChanged=true;
             }
         }
+        const auto previousDeepest = g_uiDeepestKeyRawM.exchange(deepest, std::memory_order_relaxed);
+        previewChanged |= previousDeepest != deepest;
         g_tmTrackedMaxRawMilli.store(maxRaw);g_tmTrackedMaxOutMilli.store(maxOut);
+#if defined(HALLJOY_RUST_MAPPING)
+        if (const auto token = halljoy_capture_token_v1()) {
+            std::array<float, halljoy::keycode::kCount> frameDepths{};
+            for (auto hid : halljoy::k4_onboard::kSlotHid)
+                if (hid && hid < frameDepths.size()) frameDepths[hid] = source.getDepth(hid);
+            const auto code = halljoy_physical_binding_v1(frameDepths.data(),
+                tracked ? tracked->keys.data() : nullptr, tracked ? static_cast<size_t>(tracked->count) : 0u);
+            previewChanged |= halljoy_capture_sample_v1(token, code, frameDepths[code]) != 0;
+        }
+#else
         if(g_bindCaptureEnabled.load()) {
-            uint16_t best=0,depth=0;
+            uint16_t best=0;
+            float depth=0.0f;
             for(auto hid:halljoy::k4_onboard::kSlotHid) if(hid) {
-                const auto value=source.getMilli(hid);if(value>depth){depth=value;best=hid;}
+                const auto value=source.getDepth(hid);if(value>depth){depth=value;best=hid;}
             }
-            const bool down=depth>=120;
-            if(down && !g_bindHadDown.exchange(down)) g_bindCapturedPacked.store(best|(uint32_t(depth)<<16));
+            const bool down=depth>=0.12f;
+            if(down && !g_bindHadDown.exchange(down))
+                g_bindCapturedPacked.store(best|(static_cast<uint32_t>(depth*1000.0f+0.5f)<<16));
             else g_bindHadDown.store(down);
         } else g_bindHadDown.store(false);
-        if(previewChanged)NotifyOnboardPreview();
+#endif
+        if (previewChanged) {
+#if defined(HALLJOY_RUST_MAPPING)
+            halljoy_preview_notify_v1(WM_APP_ANALOG_PREVIEW_READY);
+#else
+            NotifyOnboardPreview();
+#endif
+        }
         return;
     }
 
@@ -3191,6 +3215,9 @@ void Backend_Tick()
     // native SparkLink/Sayo/addressed backends. This also allows simultaneous rate
     // comparison instead of silently disabling Wooting/Madlions when IROK is present.
     cache.wootingReady = g_wootingReady.load(std::memory_order_acquire);
+#if defined(HALLJOY_RUST_MAPPING)
+    cache.wootingReady = cache.wootingReady && AnalogHostClient_IsInitialised();
+#endif
     cache.mode = (WootingAnalog_KeycodeType)g_keycodeMode.load(std::memory_order_relaxed);
     static uint32_t s_lastHandledKeyEventSeq = 0;
     static ULONGLONG s_lastFullAssistTickMs = 0;
@@ -3226,7 +3253,8 @@ void Backend_Tick()
     ProviderV2ShadowTick providerV2Shadow{};
     bool providerV2Projected = false;
     std::uint64_t providerV2SampleGeneration = 0;
-    auto providerV2Lease = AnalogHostClient_AcquireProviderV2Snapshot();
+    auto providerV2Lease = uapTickCaptured ? AnalogHostClient_AcquireProviderV2Snapshot() :
+        AnalogHostProviderV2ReadLease{};
     const bool providerV2LeaseMatchesDense = uapTickCaptured &&
         providerV2Lease &&
         halljoy::provider_v2_shadow::MatchesCapturedPublication(
@@ -3343,6 +3371,27 @@ void Backend_Tick()
         }
     }
 
+#ifndef HALLJOY_DISABLE_MIDI
+    // MIDI observes raw analog directly, before inversion/curves and independent of pad count/UI.
+    MidiOutput_Tick([](void* context, std::uint16_t hid) -> halljoy::midi::Input {
+        auto& source = *static_cast<HidCache*>(context);
+        if (MouseBind_IsPseudoHid(hid)) return {}; // No digital depth synthesis.
+        const float raw = ReadRaw01Cached(hid, source);
+        const auto& native = ReadNativeCached(hid, source);
+        const bool available = native.owned ||
+            (source.hasAuthoritativeProviderV2 ? source.providerV2Raw.owned.test(hid) :
+             source.wootingReady && g_knownDeviceCount.load(std::memory_order_relaxed) > 0);
+        halljoy::midi::Input input{};
+        input.available = available;
+        input.depth = raw;
+        return input;
+    }, &cache,+[](void*,halljoy::observation::Sink sink) {
+        NativeAnalogBackends_VisitObservations(sink);
+        if(AnalogHostClient_IsInitialised())
+            if(const auto tracker=halljoy::observation::uap.load(std::memory_order_acquire)) tracker->Visit(sink);
+    });
+
+#endif
     // One immutable, deduplicated subscription for both independent consumers.
     const auto tracked = g_trackingSnapshot.load(std::memory_order_acquire);
     const int cnt = tracked ? tracked->count : 0;
@@ -3350,12 +3399,16 @@ void Backend_Tick()
     uint16_t maxOutM = 0;
     uint16_t maxRawHid = 0;
     uint16_t maxOutHid = 0;
+    float deepest = 0.0f;
 
     // Command shortcuts (Block toggle, Pause/Resume) also see analog presses,
     // so keys whose digital event is blocked still work as shortcuts.
-    halljoy::shortcuts::Analog([&](unsigned hid){return static_cast<unsigned>(std::clamp(std::lround(ReadRaw01Cached(static_cast<uint16_t>(hid),cache)*1000.f),0l,1000l));});
+    halljoy::shortcuts::Analog([&](unsigned hid){return ReadRaw01Cached(static_cast<uint16_t>(hid),cache)*1000.0f;});
     const auto inputEvidenceTime = GetTickCount64();
-    // UI snapshot update
+    // Publish one wake for the entire snapshot.
+#if defined(HALLJOY_RUST_MAPPING)
+    bool previewChanged = false;
+#endif
     for (int i = 0; i < cnt; ++i)
     {
         uint16_t hid = tracked->keys[i];
@@ -3363,10 +3416,22 @@ void Backend_Tick()
 
         float raw = ReadRaw01Cached(hid, cache);
         float filtered = ReadFiltered01Cached(hid, cache);
+        float previewRaw = raw;
+        float previewFiltered = filtered;
+#if defined(HALLJOY_RUST_MAPPING)
+        if (MouseBind_IsWheelHid(hid)) {
+            const unsigned directions = Bindings_GetAnalogWheelDirections(Backend_GetVirtualGamepadCount());
+            previewRaw = previewFiltered = ReadMouseWheelPreview(hid, cache, directions);
+        }
+#endif
 
         int rawM = (int)std::lround(raw * 1000.0f);
         rawM = std::clamp(rawM, 0, 1000);
-        g_uiRawM[hid].store((uint16_t)rawM, std::memory_order_relaxed);
+#if defined(HALLJOY_RUST_MAPPING)
+        if (g_uiRawM[hid].load(std::memory_order_relaxed) != previewRaw) previewChanged = true;
+#endif
+        g_uiRawM[hid].store(previewRaw, std::memory_order_relaxed);
+        ObserveKeyboardPreviewDepth(hid, raw, deepest);
         halljoy::input_privilege::analogPresses.Observe(hid, static_cast<unsigned>(rawM), inputEvidenceTime);
         if ((uint16_t)rawM >= maxRawM)
         {
@@ -3382,20 +3447,22 @@ void Backend_Tick()
             maxOutHid = hid;
         }
 
-        uint16_t newV = (uint16_t)outM;
-        uint16_t oldV = g_uiAnalogM[hid].load(std::memory_order_relaxed);
-        if (oldV != newV) {
-            int diff = std::abs((int)newV - (int)oldV);
-            bool edge = (oldV == 0 || newV == 0 || oldV == 1000 || newV == 1000);
-            if (diff >= 2 || edge)
-            {
-                g_uiAnalogM[hid].store(newV, std::memory_order_relaxed);
-                int chunk = hid / 64;
-                int bit = hid % 64;
-                g_uiDirty[chunk].fetch_or(1ULL << bit, std::memory_order_relaxed);
-            }
+        const auto previous = g_uiAnalogM[hid].load(std::memory_order_relaxed);
+        if (previous != previewFiltered) {
+            g_uiAnalogM[hid].store(previewFiltered, std::memory_order_relaxed);
+            g_uiDirty[hid / 64].fetch_or(1ULL << (hid % 64), std::memory_order_relaxed);
+#if defined(HALLJOY_RUST_MAPPING)
+            previewChanged = true;
+#endif
         }
     }
+#if defined(HALLJOY_RUST_MAPPING)
+    if (g_uiDeepestKeyRawM.load(std::memory_order_relaxed) != deepest) previewChanged = true;
+#endif
+    g_uiDeepestKeyRawM.store(deepest, std::memory_order_relaxed);
+#if defined(HALLJOY_RUST_MAPPING)
+    if (previewChanged) halljoy_preview_notify_v1(WM_APP_ANALOG_PREVIEW_READY);
+#endif
     g_tmTrackedMaxRawMilli.store(maxRawM, std::memory_order_relaxed);
     g_tmTrackedMaxOutMilli.store(maxOutM, std::memory_order_relaxed);
     ULONGLONG lastInputLog = g_lastInputStateLogMs.load(std::memory_order_relaxed);
@@ -3475,16 +3542,31 @@ void Backend_Tick()
     }
 
     // Bind capture includes the two stable Soup/UAP extended layer-key codes.
+#if defined(HALLJOY_RUST_MAPPING)
+    if (const auto token = halljoy_capture_token_v1())
+    {
+        if (tracked) for (int i = 0; i < tracked->count; ++i)
+            if (!halljoy::keycode::IsStandardHid(tracked->keys[i]))
+                ReadRaw01Cached(tracked->keys[i], cache);
+        for (uint16_t hid = 1; hid < 256; ++hid)
+            if (!MouseBind_IsPseudoHid(hid)) ReadRaw01Cached(hid, cache);
+        ReadRaw01Cached(halljoy::keycode::kOem1, cache);
+        ReadRaw01Cached(halljoy::keycode::kFn, cache);
+        const auto bestHid = halljoy_physical_binding_v1(cache.raw.data(),
+            tracked ? tracked->keys.data() : nullptr, tracked ? static_cast<size_t>(tracked->count) : 0u);
+        if (halljoy_capture_sample_v1(token, bestHid, cache.raw[bestHid]))
+            halljoy_preview_notify_v1(WM_APP_ANALOG_PREVIEW_READY);
+    }
+#else
     if (g_bindCaptureEnabled.load(std::memory_order_acquire))
     {
         uint16_t bestHid = 0;
-        int bestRawM = 0;
+        float bestRaw = 0.0f;
         const auto consider = [&](uint16_t hid) {
             const float raw = ReadRaw01Cached(hid, cache);
-            const int rawM = static_cast<int>(std::lround(raw * 1000.0f));
-            if (rawM > bestRawM)
+            if (raw > bestRaw)
             {
-                bestRawM = rawM;
+                bestRaw = raw;
                 bestHid = hid;
             }
         };
@@ -3499,11 +3581,12 @@ void Backend_Tick()
         consider(halljoy::keycode::kOem1);
         consider(halljoy::keycode::kFn);
 
-        bool down = (bestRawM >= 120);
+        const bool down = bestRaw >= 0.12f;
         bool hadDown = g_bindHadDown.load(std::memory_order_relaxed);
         if (down && !hadDown && bestHid != 0)
         {
-            uint32_t packed = (uint32_t)(bestHid & 0xFFFFu) | ((uint32_t)(bestRawM & 0xFFFFu) << 16);
+            const auto displayedDepth = static_cast<uint32_t>(bestRaw*1000.0f+0.5f);
+            uint32_t packed = bestHid | (displayedDepth << 16);
             g_bindCapturedPacked.store(packed, std::memory_order_release);
         }
         g_bindHadDown.store(down, std::memory_order_relaxed);
@@ -3512,6 +3595,7 @@ void Backend_Tick()
     {
         g_bindHadDown.store(false, std::memory_order_relaxed);
     }
+#endif
 
     const bool snappyJoystick = Settings_GetSnappyJoystick();
     const bool lastKeyPriority = Settings_GetLastKeyPriority();
@@ -3528,7 +3612,18 @@ void Backend_Tick()
     std::array<std::uint32_t, kMaxVirtualPads>
         shadowProviderNeutralFieldMasks{};
 
+#if defined(HALLJOY_RUST_MAPPING)
+    const int logicalPads = int(halljoy_output_count_v1(
+        g_virtualPadCount.load(std::memory_order_acquire), g_virtualPadsEnabled.load(std::memory_order_acquire)));
+    if (!logicalPads)
+    {
+        // Keep the mouse preview live in a MIDI-only profile.
+        float x{}, y{};
+        ReadMouseStickSample(mouseToStickEnabled, mouseTarget, x, y);
+    }
+#else
     int logicalPads = std::clamp(g_virtualPadCount.load(std::memory_order_acquire), 1, kMaxVirtualPads);
+#endif
     for (int pad = 0; pad < logicalPads; ++pad)
     {
         const PadFramePair frames = BuildReportFramesForPad(pad, cache,
@@ -3554,7 +3649,7 @@ void Backend_Tick()
                 [](const void* context, std::uint16_t hid) -> int {
                     const auto& c = *static_cast<const HidCache*>(context);
                     return hid < c.native.size() && c.hasNative.test(hid) && c.native[hid].owned
-                        ? static_cast<int>(c.native[hid].milli) : -1;
+                        ? static_cast<int>(std::lround(c.native[hid].depth * 1000.f)) : -1;
                 }, &cache);
         }
 
@@ -3572,7 +3667,7 @@ void Backend_Tick()
         PublishLastReport(pad, report);
     }
 
-    if (providerV2Shadow.eligible)
+    if (providerV2Shadow.eligible && logicalPads > 0)
     {
         const bool curveGenerationStable =
             tickCurveGeneration == BackendCurve_GetGeneration();
@@ -3622,10 +3717,18 @@ void Backend_Tick()
         }
     }
 
+#if defined(HALLJOY_RUST_MAPPING)
+    if (logicalPads && g_virtualPadsEnabled.load(std::memory_order_acquire) && !KeychronOnboard_OwnsOutput())
+    {
+        const auto outputCount = static_cast<std::uint32_t>(logicalPads);
+        const auto changedMask = halljoy_output_changed_v1(outputCount, g_reports.data(),
+            g_lastSentReports.data(), g_lastSentValid.data());
+#else
     if (g_virtualPadsEnabled.load(std::memory_order_acquire) && !KeychronOnboard_OwnsOutput())
     {
         const std::uint32_t outputCount = static_cast<std::uint32_t>(std::clamp(
             g_virtualPadCount.load(std::memory_order_acquire), 1, kMaxVirtualPads));
+#endif
         std::array<halljoy::vigem_output::XusbReportV1, kMaxVirtualPads>
             outputReports{};
         std::array<bool, kMaxVirtualPads> changedPads{};
@@ -3637,9 +3740,13 @@ void Backend_Tick()
             const size_t index = static_cast<size_t>(i);
             const XUSB_REPORT& report = g_reports[index];
             outputReports[index] = ToOutputReport(report);
+#if defined(HALLJOY_RUST_MAPPING)
+            const bool changed = (changedMask & (1u << i)) != 0;
+#else
             const bool valid = g_lastSentValid[index] != 0;
             const bool changed = !valid ||
                 IsReportDifferent(report, g_lastSentReports[index]);
+#endif
             changedPads[index] = changed;
             hasChangedCandidate = hasChangedCandidate || changed;
             BackendTracePadWindow* tracePad =
@@ -3700,6 +3807,32 @@ void Backend_Tick()
             const auto publishResult = g_vigemOutputRuntime.TryPublish(
                 outputReports.data(), outputCount, validMask,
                 BackendQpcTimestampUs(publishQpc), &publicationSequence);
+#if defined(HALLJOY_RUST_MAPPING)
+            if (SparkSu75DiagnosticsActive())
+            {
+                // Sample accepted reports and rejections on separate clocks so
+                // a burst of motion cannot hide a transition to a failed publish.
+                constexpr auto resultCount = static_cast<std::size_t>(
+                    halljoy::vigem_output::OutputPublishResult::SessionUnavailable) + 1;
+                static std::array<ULONGLONG, resultCount> nextLogByResult{};
+                const auto now = GetTickCount64();
+                auto& nextLog = nextLogByResult[static_cast<std::size_t>(publishResult)];
+                if (now >= nextLog)
+                {
+                    nextLog = now + 50;
+                    const auto& first = outputReports[0];
+                    const auto checkpoint = publicationSequence
+                        ? halljoy::vigem_output::ComputeReportCheckpoint(
+                            outputReports.data(), outputCount, validMask)
+                        : 0;
+                    char line[228]{};
+                    sprintf_s(line, "trace.su75.publish result=%u seq=%llu checkpoint=%llu pads=%u p0_lx=%d p0_ly=%d block_bound_keys=%u",
+                        unsigned(publishResult), publicationSequence, checkpoint, outputCount,
+                        first.thumbLX, first.thumbLY, unsigned(Settings_GetBlockBoundKeys()));
+                    SupportLog_Trace(line);
+                }
+            }
+#endif
             if (Alumix104_TrialConnected())
             {
                 bool nonneutral = false;
@@ -3891,20 +4024,136 @@ bool BackendUI_TestTrackedUnion() {
 }
 #endif
 
+float BackendUI_GetAnalogDepth(uint16_t hid)
+{
+    return halljoy::keycode::IsSupported(hid) ? g_uiAnalogM[hid].load(std::memory_order_relaxed) : 0.0f;
+}
+
+float BackendUI_GetRawDepth(uint16_t hid)
+{
+    return halljoy::keycode::IsSupported(hid) ? g_uiRawM[hid].load(std::memory_order_relaxed) : 0.0f;
+}
+
 uint16_t BackendUI_GetAnalogMilli(uint16_t hid)
 {
-    if (!halljoy::keycode::IsSupported(hid)) return 0;
-    return g_uiAnalogM[hid].load(std::memory_order_relaxed);
+    return static_cast<std::uint16_t>(BackendUI_GetAnalogDepth(hid) * 1000.0f + 0.5f);
 }
 
 uint16_t BackendUI_GetRawMilli(uint16_t hid)
 {
-    if (!halljoy::keycode::IsSupported(hid)) return 0;
-    return g_uiRawM[hid].load(std::memory_order_relaxed);
+    return static_cast<std::uint16_t>(BackendUI_GetRawDepth(hid) * 1000.0f + 0.5f);
 }
+
+float BackendUI_GetDeepestKeyRawDepth() noexcept
+{
+    return Backend_IsRuntimeAdmissionOpen() ? g_uiDeepestKeyRawM.load(std::memory_order_relaxed) : 0.0f;
+}
+
+#if defined(HALLJOY_RUST_MAPPING)
+bool Backend_TestMouseWheelBindings()
+{
+    BindingsSnapshot saved{};
+    Bindings_Capture(saved);
+    Bindings_Apply({});
+    Bindings_SetAxisPlusForPad(0, Axis::LX, kMouseBindHidWheelUp);
+    Bindings_SetTriggerForPad(0, Trigger::LT, kMouseBindHidWheelDown);
+    Bindings_AddButtonHidForPad(0, GameButton::A, kMouseBindHidWheelUp);
+    Bindings_AddButtonHidForPad(0, GameButton::DpadDown, kMouseBindHidWheelDown);
+    halljoy_mouse_wheel_scroll_v1(120, 1000, 40, 25, 0);
+    halljoy_mouse_wheel_scroll_v1(-240, 1000, 60, 25, 0);
+    const auto reportAt = [](uint64_t us) {
+        HidCache cache{};
+        cache.mouseWheel = halljoy_mouse_wheel_sample_v2(us, 0);
+        cache.hasMouseWheel = true;
+        ProviderV2ShadowTick shadow{};
+        return BuildReportFramesForPad(0, cache, shadow, false, false, 0.1f, false, 0).qualified;
+    };
+    using namespace halljoy::controller;
+    constexpr auto a = ButtonMask(ButtonV1::South);
+    constexpr auto down = ButtonMask(ButtonV1::DpadDown);
+    HidCache preview{};
+    preview.mouseWheel = halljoy_mouse_wheel_sample_v2(2000, 0);
+    preview.hasMouseWheel = true;
+    const unsigned directions = Bindings_GetAnalogWheelDirections(1);
+    const bool previewMatches = directions == 3u &&
+        ReadMouseWheelPreview(kMouseBindHidWheelUp, preview, directions) == 0.25f &&
+        ReadMouseWheelPreview(kMouseBindHidWheelDown, preview, directions) == 0.5f &&
+        ReadMouseWheelPreview(kMouseBindHidWheelUp, preview, 0u) == 1.0f;
+    const auto pressed = reportAt(2000);
+    const auto held = reportAt(41000);
+    const auto released = reportAt(61000);
+    Bindings_SetTriggerForPad(0, Trigger::LT, 0);
+    Bindings_SetTriggerForPad(1, Trigger::LT, kMouseBindHidWheelDown);
+    const bool checksActivePads = Bindings_GetAnalogWheelDirections(1) == 1u &&
+        Bindings_GetAnalogWheelDirections(2) == 3u;
+    Bindings_SetAxisMinusForPad(0, Axis::LX, kMouseBindHidWheelDown);
+    Bindings_SetTriggerForPad(0, Trigger::LT, kMouseBindHidWheelDown);
+    halljoy_mouse_wheel_scroll_v1(120, 62000, 40, 80, 0);
+    const auto beforeReverse = reportAt(62000);
+    halljoy_mouse_wheel_scroll_v1(-120, 63000, 40, 90, 0);
+    const auto afterReverse = reportAt(63000);
+    preview.mouseWheel = halljoy_mouse_wheel_sample_v2(63000, 0);
+    const auto pairedDirections = Bindings_GetAnalogWheelDirections(1);
+    const bool paired = (pairedDirections & kAnalogWheelPaired) &&
+        beforeReverse.leftStickX > 26210 && beforeReverse.leftStickX < 26220 &&
+        afterReverse.leftStickX < -3270 && afterReverse.leftStickX > -3285 &&
+        afterReverse.leftTrigger >= 229 &&
+        ReadMouseWheelPreview(kMouseBindHidWheelUp, preview, pairedDirections) == 0.0f &&
+        ReadMouseWheelPreview(kMouseBindHidWheelDown, preview, pairedDirections) == 0.1f;
+
+    Bindings_SetAxisMinusForPad(0, Axis::LX, kMouseBindHidWheelUp);
+    Bindings_SetAxisPlusForPad(0, Axis::LX, kMouseBindHidWheelDown);
+    halljoy_mouse_wheel_scroll_v1(120, 64000, 40, 80, 0);
+    halljoy_mouse_wheel_scroll_v1(-120, 65000, 40, 90, 0);
+    const auto reversedMapping = reportAt(65000);
+    const bool reversed = reversedMapping.leftStickX > 3270 && reversedMapping.leftStickX < 3285;
+
+    Bindings_Apply(saved);
+    const auto reset = halljoy_mouse_wheel_sample_v2(66000, 0);
+    const bool ok = previewMatches && checksActivePads && paired && reversed && pressed.buttons == (a | down) && held.buttons == down && released.buttons == 0 &&
+        pressed.leftStickX == 8192 && pressed.leftTrigger == 128 &&
+        released.leftStickX == pressed.leftStickX && released.leftTrigger == pressed.leftTrigger &&
+        reset.analog[0] == 0.0f && reset.analog[1] == 0.0f;
+    std::printf("MOUSE_WHEEL_BINDINGS=%s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool BackendUI_TestDeepestKeyPreview()
+{
+    float depth = 0.0f;
+    ObserveKeyboardPreviewDepth(4, 0.3801f, depth);
+    ObserveKeyboardPreviewDepth(kMouseBindHidLButton, 1.0f, depth);
+    ObserveKeyboardPreviewDepth(7, 0.3802f, depth);
+    const bool followsDeeperKey = depth == 0.3802f;
+    depth = 0.0f;
+    ObserveKeyboardPreviewDepth(4, 0.5301f, depth);
+    ObserveKeyboardPreviewDepth(7, 0, depth);
+    const bool fallsBackToHeldKey = depth == 0.5301f;
+    depth = 0;
+    ObserveKeyboardPreviewDepth(4, 0, depth);
+    ObserveKeyboardPreviewDepth(7, 0, depth);
+    ObserveKeyboardPreviewDepth(kMouseBindHidWheelUp, 1.0f, depth);
+    return followsDeeperKey && fallsBackToHeldKey && depth == 0;
+}
+#endif
 
 void BackendUI_SetBindCapture(bool enable, bool waitForRelease)
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    if (enable && !waitForRelease) {
+        // Use the visible snapshot once, without touching a provider from
+        // the UI thread. A held key must not satisfy the new request.
+        const auto tracked = g_trackingSnapshot.load(std::memory_order_acquire);
+        std::array<float, halljoy::keycode::kCount> depths{};
+        if (tracked) for (int i = 0; i < tracked->count; ++i) {
+            const auto hid = tracked->keys[i];
+            if (hid < depths.size()) depths[hid] = BackendUI_GetRawDepth(hid);
+        }
+        waitForRelease = halljoy_physical_binding_v1(depths.data(), tracked ? tracked->keys.data() : nullptr,
+            tracked ? static_cast<size_t>(tracked->count) : 0u) != 0;
+    }
+    halljoy_capture_reset_v1(enable ? 1 : 0, waitForRelease ? 1 : 0);
+#else
     if(enable && waitForRelease) {
         g_bindCapturedPacked.store(0,std::memory_order_release);
         g_bindHadDown.store(true,std::memory_order_release);
@@ -3915,11 +4164,16 @@ void BackendUI_SetBindCapture(bool enable, bool waitForRelease)
         g_bindCapturedPacked.store(0, std::memory_order_release);
         g_bindHadDown.store(false, std::memory_order_relaxed);
     }
+#endif
 }
 
 bool BackendUI_ConsumeBindCapture(uint16_t* outHid, uint16_t* outRawMilli)
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    const auto p = halljoy_capture_take_v1();
+#else
     uint32_t p = g_bindCapturedPacked.exchange(0, std::memory_order_acq_rel);
+#endif
     if (!p) return false;
     if (outHid) *outHid = (uint16_t)(p & 0xFFFFu);
     if (outRawMilli) *outRawMilli = (uint16_t)((p >> 16) & 0xFFFFu);
@@ -4267,24 +4521,14 @@ static void CollectAnalogTelemetry(BackendAnalogTelemetry* out, bool diagnostic)
 
 void Backend_GetMouseStickDebug(BackendMouseStickDebug* out)
 {
-    if (!out) return;
-    BackendMouseStickDebug d{};
-    d.enabled = (g_mouseDbgEnabled.load(std::memory_order_relaxed) != 0);
-    d.usingRawInput = (g_mouseDbgUsingRaw.load(std::memory_order_relaxed) != 0);
-    d.targetX = (float)g_mouseDbgTargetX10.load(std::memory_order_relaxed) / 10.0f;
-    d.targetY = (float)g_mouseDbgTargetY10.load(std::memory_order_relaxed) / 10.0f;
-    d.followerX = (float)g_mouseDbgFollowerX10.load(std::memory_order_relaxed) / 10.0f;
-    d.followerY = (float)g_mouseDbgFollowerY10.load(std::memory_order_relaxed) / 10.0f;
-    d.outputX = (float)g_mouseDbgOutX1000.load(std::memory_order_relaxed) / 1000.0f;
-    d.outputY = (float)g_mouseDbgOutY1000.load(std::memory_order_relaxed) / 1000.0f;
-    d.radius = std::max(0.001f, (float)g_mouseDbgRadius1000.load(std::memory_order_relaxed) / 1000.0f);
-    *out = d;
+    if (out) *out = g_mousePreview.load(std::memory_order_relaxed);
 }
 
 void Backend_NotifyDeviceChange()
 {
     if (!g_runtimeAdmission.load(std::memory_order_acquire))
         return;
+    NativeAnalogBackends_RequestDiscovery();
     // The UAP child deliberately has no periodic discovery thread.  Forward
     // topology notifications to its supervisor, which filters UAP source changes before a
     // bounded replacement and never enumerates HID from the UI thread.
@@ -4295,6 +4539,11 @@ void Backend_NotifyDeviceChange()
     // the child is starting. Its owner already detects failures/timeouts and
     // retries with bounded backoff, including after a driver becomes available.
 
+}
+
+bool Backend_IsPhysicalKeyDown(uint16_t hid) noexcept
+{
+    return hid < g_physicalDown.size() && g_physicalDown[hid].load(std::memory_order_relaxed) != 0;
 }
 
 void Backend_NotifyKeyboardEvent(
@@ -4337,9 +4586,15 @@ void Backend_NotifyKeyboardEvent(
     g_keyboardEventSeq.fetch_add(1u, std::memory_order_release);
 }
 
+void Backend_RequestMouseMotionReset() noexcept
+{
+    g_mouseMotionResetRequested.store(true, std::memory_order_release);
+    RealtimeLoop_NotifyInputChanged();
+}
+
 void Backend_AddMouseDelta(int dx, int dy)
 {
-    if (!g_runtimeAdmission.load(std::memory_order_acquire)) return;
+    if (!g_runtimeAdmission.load(std::memory_order_acquire) || !Settings_GetMouseToStickEnabled()) return;
     if (dx != 0)
     {
         int old = g_mouseRawAccumDx.load(std::memory_order_relaxed);
@@ -4362,6 +4617,13 @@ void Backend_AddMouseDelta(int dx, int dy)
     }
 }
 
+void Backend_ResetMouseBindState() noexcept
+{
+    for (auto& button : g_mouseBindButtons)
+        button.store(0, std::memory_order_release);
+    ResetMouseBindWheel();
+}
+
 void Backend_SetMouseBindButtonState(uint16_t mouseBindHid, bool down)
 {
     if (!g_runtimeAdmission.load(std::memory_order_acquire)) return;
@@ -4376,16 +4638,18 @@ void Backend_SetMouseBindButtonState(uint16_t mouseBindHid, bool down)
     }
 }
 
-void Backend_PulseMouseBindWheel(uint16_t mouseBindHid)
+void Backend_ScrollMouseBindWheel(int delta)
 {
-    if (!g_runtimeAdmission.load(std::memory_order_acquire)) return;
-    // Keep wheel as a short digital pulse.
-    constexpr ULONGLONG kPulseMs = 42;
-    ULONGLONG until = GetTickCount64() + kPulseMs;
-    if (mouseBindHid == kMouseBindHidWheelUp)
-        g_mouseWheelPulseUpUntilMs.store(until, std::memory_order_relaxed);
-    else if (mouseBindHid == kMouseBindHidWheelDown)
-        g_mouseWheelPulseDownUntilMs.store(until, std::memory_order_relaxed);
+    if (delta == 0 || !g_runtimeAdmission.load(std::memory_order_acquire)) return;
+    const auto nowQpc = BackendQpcNow();
+#if defined(HALLJOY_RUST_MAPPING)
+    halljoy_mouse_wheel_scroll_v1(delta, BackendQpcTimestampUs(nowQpc), Settings_GetMouseWheelPressMs(),
+        Settings_GetMouseWheelStepPercent(), Settings_GetMouseWheelDecay());
+#else
+    auto& deadline = delta > 0 ? g_mouseWheelPulseUpUntilMs : g_mouseWheelPulseDownUntilMs;
+    deadline.store(GetTickCount64() + Settings_GetMouseWheelPressMs(), std::memory_order_relaxed);
+#endif
+    RealtimeLoop_NotifyInputChangedAt(nowQpc);
 }
 
 void Backend_SetVirtualGamepadCount(int count)
@@ -4443,6 +4707,7 @@ bool BackendNative_SparkOwnsHid(std::uint16_t hidUsage)
 {
     if (hidUsage == 0 || hidUsage >= kSparkKeyCount || !BackendNative_SparkPresent())
         return false;
+    if(g_sparkModelToken.load()) {bool owned=false;(void)SparkModelValue(hidUsage,&owned);return owned;}
     for (const auto& mapped : g_sparkRowColToHid)
     {
         if (mapped.load(std::memory_order_relaxed) == hidUsage)
@@ -4451,11 +4716,17 @@ bool BackendNative_SparkOwnsHid(std::uint16_t hidUsage)
     return false;
 }
 
+static float BackendNative_SparkGetDepth(std::uint16_t hidUsage)
+{
+    if(g_sparkModelToken.load())return SparkModelValue(hidUsage);
+    return hidUsage < g_sparkAnalogDepth.size()
+        ? g_sparkAnalogDepth[hidUsage].load(std::memory_order_relaxed)
+        : 0.0f;
+}
+
 std::uint16_t BackendNative_SparkGetMilli(std::uint16_t hidUsage)
 {
-    return hidUsage < g_sparkAnalogMilli.size()
-        ? g_sparkAnalogMilli[hidUsage].load(std::memory_order_relaxed)
-        : 0;
+    return static_cast<std::uint16_t>(BackendNative_SparkGetDepth(hidUsage) * 1000.0f + 0.5f);
 }
 
 bool BackendNative_SparkGetSnapshotV2(halljoy::native_analog_snapshot::OutputV1 output)
@@ -4490,6 +4761,9 @@ bool BackendNative_SparkGetSnapshotV2(halljoy::native_analog_snapshot::OutputV1 
         source.ownedHid = owned.data();
         source.codeCount = owned.size();
         source.milli = milli.data();
+        const auto modelToken=g_sparkModelToken.load();
+        const auto* factoryMap = halljoy::sparklink::model_layout::Factory(modelToken);
+        const bool modelRemap=halljoy::native_layout::UsesRemapping(modelToken);
         if (connected)
         {
             int effectiveRows = std::clamp(g_sparkRowCount.load(std::memory_order_relaxed),
@@ -4507,14 +4781,20 @@ bool BackendNative_SparkGetSnapshotV2(halljoy::native_analog_snapshot::OutputV1 
                 {
                     const auto index = static_cast<std::size_t>(row) *
                         kSparkColsPerRow + static_cast<std::size_t>(col);
-                    const std::uint16_t hid = g_sparkRowColToHid[index]
-                        .load(std::memory_order_relaxed);
-                    if (hid != 0)
+                    const auto factory = halljoy::sparklink::model_layout::FactoryHid(factoryMap, index);
+                    if (factoryMap && !factory) continue;
+                    const std::uint16_t hid = factoryMap && !modelRemap
+                        ? factory
+                        :g_sparkRowColToHid[index].load(std::memory_order_relaxed);
+                    if (hid != 0) {
                         owned[hid] = 1;
+                        if(modelToken && index<g_sparkPhysicalDepth.size())
+                            milli[hid]=std::max(milli[hid],static_cast<std::uint16_t>(g_sparkPhysicalDepth[index].load() * 1000.0f + 0.5f));
+                    }
                 }
             }
-            for (std::size_t hid = 1; hid < milli.size(); ++hid)
-                milli[hid] = g_sparkAnalogMilli[hid].load(std::memory_order_relaxed);
+            if(!modelToken)for (std::size_t hid = 1; hid < milli.size(); ++hid)
+                milli[hid] = static_cast<std::uint16_t>(g_sparkAnalogDepth[hid].load(std::memory_order_relaxed) * 1000.0f + 0.5f);
         }
         const std::uint64_t after = g_sparkPublicationSequence.load(std::memory_order_acquire);
         if (before == after && (after & 1u) == 0)
@@ -4540,10 +4820,11 @@ void BackendNative_SparkTelemetry(NativeAnalogBackendTelemetry* out)
     out->usagePage = g_sparkUsagePage.load(std::memory_order_relaxed);
     out->verifiedLayoutToken = out->connected ? halljoy::sparklink::ExperimentalToken(
         out->vendorId,out->productId,out->usagePage) : 0;
+    if(out->connected && g_sparkRouteOkSeq.load()!=0 && g_sparkModelToken.load())out->verifiedLayoutToken=g_sparkModelToken.load();
     out->usage = kSparkKnownUsage;
     out->mappedKeys = static_cast<std::uint32_t>(SparkActiveRowCount() * kSparkColsPerRow);
     std::uint32_t active = 0;
-    for (const auto& value : g_sparkAnalogMilli)
+    for (const auto& value : g_sparkAnalogDepth)
         if (value.load(std::memory_order_relaxed) != 0) ++active;
     out->activeKeys = active;
     out->inputReportBytes = g_sparkInputReportLen;
@@ -4568,7 +4849,8 @@ void BackendNative_SparkTelemetry(NativeAnalogBackendTelemetry* out)
     if (out->connected && halljoy::sparklink::GenericOnly(out->vendorId, out->productId))
     {
         out->connected = ok != 0;
-        out->genericProtocol = out->connected;
+        out->genericProtocol = out->connected &&
+            out->verifiedLayoutToken != halljoy::sparklink::model_layout::Flash75ProToken;
     }
 }
 
@@ -4585,16 +4867,21 @@ bool BackendNative_SayoOwnsHid(std::uint16_t hidUsage)
     return false;
 }
 
-std::uint16_t BackendNative_SayoGetMilli(std::uint16_t hidUsage)
+static float BackendNative_SayoGetDepth(std::uint16_t hidUsage)
 {
     const auto last = g_sayoLastDepthMs.load(std::memory_order_acquire);
     if (!BackendNative_SayoPresent() || !last ||
         halljoy::monotonic_time::SaturatingAgeMs(GetTickCount64(), last) > kSayoDepthFreshMs)
         return 0;
-    uint16_t value=0;
+    float value=0.0f;
     for (size_t i=0;i<3;++i) if (hidUsage && SayoMatchesHid(i,hidUsage))
-        value=std::max(value,g_sayoPhysicalMilli[i].load(std::memory_order_relaxed));
+        value=std::max(value,g_sayoPhysicalDepth[i].load(std::memory_order_relaxed));
     return value;
+}
+
+std::uint16_t BackendNative_SayoGetMilli(std::uint16_t hidUsage)
+{
+    return static_cast<std::uint16_t>(BackendNative_SayoGetDepth(hidUsage) * 1000.0f + 0.5f);
 }
 
 void BackendNative_SayoTelemetry(NativeAnalogBackendTelemetry* out)
@@ -4608,7 +4895,7 @@ void BackendNative_SayoTelemetry(NativeAnalogBackendTelemetry* out)
     out->verifiedLayoutToken=out->connected ? g_sayoLayoutToken.load(std::memory_order_acquire) : 0;
     for (size_t i=0;i<3;++i) {
         if (SayoMappedHid(i)) ++out->mappedKeys;
-        if (g_sayoPhysicalMilli[i].load()!=0) ++out->activeKeys;
+        if (g_sayoPhysicalDepth[i].load()!=0) ++out->activeKeys;
     }
     out->nominalRawLevels = kSayoRawFullScale + 1u;
     out->inputReportBytes = g_sayoMaxInputReportBytes.load(std::memory_order_relaxed);
@@ -4661,6 +4948,8 @@ const NativeAnalogBackendDescriptor& BackendNative_GetSparkDescriptor()
         &BackendNative_SparkGetMilli,
         &BackendNative_SparkTelemetry,
         &BackendNative_SparkGetSnapshotV2,
+        +[](halljoy::observation::Sink sink) { g_sparkObservation.VisitDepth(sink,&BackendNative_SparkOwnsHid,&BackendNative_SparkGetDepth); },
+        nullptr, &BackendNative_SparkGetDepth,
     };
     return descriptor;
 }
@@ -4695,6 +4984,12 @@ const NativeAnalogBackendDescriptor& BackendNative_GetSayoDescriptor()
         &BackendNative_SayoOwnsHid,
         &BackendNative_SayoGetMilli,
         &BackendNative_SayoTelemetry,
+        nullptr,
+        +[](halljoy::observation::Sink sink) {
+            for(unsigned i=0;i<g_sayoPhysicalDepth.size();++i)
+                g_sayoObservation.BaselineDepth(sink,static_cast<std::uint16_t>(i+1),SayoMappedHid(i),g_sayoPhysicalDepth[i].load());
+        },
+        nullptr, &BackendNative_SayoGetDepth,
     };
     return descriptor;
 }
@@ -4766,3 +5061,5 @@ bool Backend_TestSparkFnPublication() {
 
 void Backend_GetAnalogTelemetry(BackendAnalogTelemetry* out) { CollectAnalogTelemetry(out, false); }
 void Backend_GetAnalogDiagnosticTelemetry(BackendAnalogTelemetry* out) { CollectAnalogTelemetry(out, true); }
+
+#include "sparklink_su75_self_test.h"

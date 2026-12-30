@@ -39,6 +39,9 @@
 
 namespace PremiumCombo
 {
+    enum class FaceAction : uint32_t { None, Activate, Close };
+    FaceAction HandleRetainedFacePress(int& pending, int hit, bool down, bool dropped = false);
+
     enum class ItemButtonKind : int
     {
         None = 0,
@@ -93,6 +96,7 @@ namespace PremiumCombo
     void Clear(HWND hCombo);
 
     int  AddString(HWND hCombo, const wchar_t* text);
+    int  AddUiString(HWND hCombo, const wchar_t* english);
 
     int  GetCount(HWND hCombo);
 

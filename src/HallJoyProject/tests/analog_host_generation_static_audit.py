@@ -42,6 +42,8 @@ def main() -> int:
     wait_group = function_body(host, "bool WaitForClientWorkers(")
     cleanup = function_body(host, "void CloseClientResourcesLocked() noexcept")
     supervisor_impl = function_body(host, "DWORD SupervisorThreadProcImpl()")
+    standby = function_body(host, "bool WaitForPossibleUapSource()")
+    candidates = function_body(host, "bool HasPossibleUapSource()")
     supervisor_cpp = function_body(host, "DWORD SupervisorThreadProcCpp() noexcept")
     supervisor_entry = function_body(host, "DWORD WINAPI SupervisorThreadProc(LPVOID) noexcept")
     bridge_cpp = function_body(host, "DWORD SnapshotBridgeThreadProcCpp() noexcept")
@@ -113,6 +115,42 @@ def main() -> int:
     require("AnalogHostClient_RequestDeviceRefresh()" in backend and
             "Backend_NotifyDeviceChange()" in backend,
             "WM_DEVICECHANGE forwards UAP refresh without UI-thread enumeration")
+    require("!halljoy::native_hid::ReadPresentInterfaces(buffer)) return true" in candidates and
+            candidates.find("!NativeAnalogRouting_IsClaimed(p)") < candidates.find("MayUseUapCollection(p)"),
+            "standby keeps unknown inventory available and skips metadata opens on native claims")
+    require("Status_Standby" in standby and "FALSE, INFINITE" in standby and
+            "NativeAnalogBackends_ReprobeBeforeUapRestart" in standby and
+            "HasPossibleUapSource()) return true" in standby and
+            0 <= supervisor_impl.find("WaitForPossibleUapSource()") <
+            supervisor_impl.find("PrepareProviderPlaneForChild"),
+            "standby waits without polling and tries native discovery before fallback launch")
+    registry = (HALL / "native_analog_backend_registry.cpp").read_text(encoding="utf-8-sig")
+    discovery = (ROOT.parent / "HallJoyRust/src/hid_discovery.rs").read_text(encoding="utf-8-sig")
+    start = function_body(discovery, "fn halljoy_discovery_start_v1(")
+    worker = function_body(registry, "unsigned ScanNativeDevices(")
+    gate = worker.find("std::unique_lock gate(g_discoveryGate, std::try_to_lock)")
+    locked = worker.find("if (!gate.owns_lock() || halljoy_discovery_stopping_v1(cancel)) return 0u;")
+    require("halljoy_discovery_start_v1(ScanNativeDevices)" in function_body(registry, "bool StartDiscovery()") and
+            "Worker::new(move |cancel|" in start and "scan(cancel, first.into())" in start and
+            0 <= gate < locked < worker.find("ReadPresentInterfaces(paths)") <
+            worker.find("ReprobeNativeRoutes(present)") < worker.find("last = std::move(present)") and
+            "NativeAnalogBackends_RequestDiscovery()" in backend and
+            supervisor_impl.index("NativeAnalogBackends_LockDiscoveryForFallback()") <
+            supervisor_impl.index("NativeAnalogRouting_CreateUapChild") and
+            supervisor_impl.rfind("CloseHandle(pi.hProcess)") <
+            supervisor_impl.rfind("nativeDiscoveryLease.unlock()"),
+            "independent native discovery waits for the UAP child to release HID")
+    require("NativeAnalogRouting_CreateUapChild(uapExclusions" in supervisor_impl and
+            "RemoveClaimedInterfaces(uapTopology, uapExclusions)" in supervisor_impl and
+            "RemoveClaimedInterfaces(observed, uapExclusions)" in supervisor_impl,
+            "both topologies use the current child's inherited path exclusions")
+    reprobe = supervisor_impl.find("NativeAnalogBackends_ReprobeBeforeUapRestart(presentHidPaths)")
+    require(reprobe > supervisor_impl.rfind("CloseHandle(pi.hProcess)") and
+            reprobe > supervisor_impl.rfind("InvalidateSnapshot(g_client.shared",
+                                            0, reprobe) >= 0 and
+            "if (processExitCode == kHostExitDeviceRefresh)" in supervisor_impl[:reprobe] and
+            "if (ReadHidTopology(presentHidPaths, false))" in supervisor_impl[:reprobe],
+            "passive HID reprobe uses fresh unfiltered topology after child exit and snapshot invalidation")
     require("child.invalid_process_info" in supervisor_impl and
             "if (!pi.hProcess || !pi.hThread)" in supervisor_impl,
             "impossible incomplete CreateProcess postconditions fail defensively")

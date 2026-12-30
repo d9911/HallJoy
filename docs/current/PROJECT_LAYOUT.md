@@ -1,6 +1,6 @@
 # HallJoy — актуальная структура проекта
 
-Обновлено 2026-10-31. Этот документ задаёт **текущие пути**. Датированные отчёты,
+Обновлено 2026-12-20. Этот документ задаёт **текущие пути**. Датированные отчёты,
 хеши и команды в старых worklog/handoff относятся к зафиксированным там сборкам.
 Исторический план аудита: [полный Roadmap](../v1.4/FULL_AUDIT_EXECUTION_ROADMAP_2026-09-06.md).
 История раннего аудита: [WORKLOG](../v1.4/WORKLOG.md). Начальная навигация: [docs/README](../README.md).
@@ -22,6 +22,9 @@ clone от очищенного remote main, сверяя `.local/release-state.
 - `LICENSE` and `THIRD_PARTY_NOTICES.md` — root legal notices; the latter is
   consumed by build/package scripts and shipped with releases.
 - `BUILD.cmd`, `AGENTS.md` and dotfiles — build entry point and repository rules.
+- Optional `Start.cmd` / `Update.cmd` manage a personal `.local/portable/` copy.
+- Setup packaging is an explicit `tools/build_windows_installer.ps1` action; it
+  creates new packages under `build/packages/` and preserves the ordinary EXE.
 - `docs/releases/` — all versioned release notes, indexed by `README.md`.
 - `docs/SUPPORTED_HARDWARE.md` — detailed support evidence and inventory.
 - `docs/legal/COMMERCIAL_LICENSE.md` — commercial license terms.
@@ -34,11 +37,18 @@ The Pwnage correspondence is local-only and must not enter a publication mirror.
 This reorganization changes paths/navigation only, not keyboard support or EXE.
 Backup: `.local/backups/root-structure-1790061701.zip`.
 
-## Build and replacement workflow (2026-09-19)
+## Общий код приложения
 
-Use `tools/build_release.ps1` for an incremental ordinary build with the existing
-pinned runtime. `BUILD.cmd` / `tools/build.ps1` retain the full dependency and
-release-check workflow. Both stage the EXE under `build/obj/ReleaseCandidate/x64`
+Окно, состояние интерфейса и обработка ввода находятся в `src/HallJoyApp`.
+Протоколы, расчёты и команды отрисовки лежат в `src/HallJoyRust`.
+Каталоги `HallJoyWindows`, `HallJoyLinux`, `HallJoyMac` и `HallJoyAndroid`
+содержат интеграцию с конкретными системами. Старый проект Windows нужен
+для сверки поведения и отдельных тестов. См. [проверки переноса](SHARED_APP_2026-12-20.md).
+
+## Build and replacement workflow (2026-12-20)
+
+Use `tools/build_release.ps1` for an incremental ordinary build.
+`BUILD.cmd` / `tools/build.ps1` run the full release checks. Both stage the EXE under `build/obj/ReleaseCandidate/x64`
 and use the same final atomic replacement helper.
 
 **Ordinary delivery: `build/bin/Release/x64/HallJoy.exe`.**
@@ -61,17 +71,15 @@ Interactive/device tests still require their explicit environment contract.
 | Path | Purpose |
 |---|---|
 | build/bin/Release/x64/ | Ordinary delivery; full build also updates notices/hash manifest |
-| build/obj/ReleaseCandidate/x64/ | Candidate EXE and its matching PDB/MAP before replacement |
+| build/obj/ReleaseCandidate/x64/ | Verified candidate EXE before replacement |
 | build/obj/replacement-backups/ | Previous EXEs retained by atomic replacement |
 | build/bin/<variant>/<configuration>/<platform>/ | Isolated diagnostic/simulator targets |
 | build/obj/<variant>/<configuration>/<platform>/ | Compiler objects and MSBuild data |
-| build/bin/UAP/<native or standard>/ | Rebuilt plugin ABI variants |
-| build/runtime/ | Pinned DLL inputs embedded into the EXE |
+| build/obj/HallJoyWindows/x86_64-pc-windows-msvc/ | Cargo intermediates and test binaries |
 
 All paths are checkout-relative. Packaging does not remove user profiles or
-unknown files. ABI1 runtime DLL remains required, with matching link-map/hash
-provenance for incremental builds. Legacy ABI0 common archives and the unused
-Wooting SDK import library are no longer production inputs (2026-09-27).
+unknown files. Working and release builds use native HID input.
+The former UAP DLL, link map, and closure record have been archived in local backups.
 See [replacement lifecycle evidence](BUILD_REPLACEMENT_LIFECYCLE_2026-09-19.md).
 
 ## Документация

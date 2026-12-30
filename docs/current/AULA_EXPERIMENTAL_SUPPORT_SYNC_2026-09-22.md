@@ -128,3 +128,37 @@ HERO68 HE Ultra (RM 1CA5:0407) lacks exact board proof; F75 HE HFD lacks a quali
 payload. HERO68 MINI Air/XS and HERO75 HE need exact newer-HUB UUID/layout evidence.
 AG models and BOX63 are not established compatible routes. These remain gray;
 the nine additions do not imply support for every AULA model.
+
+## WIN68 HE PRO report reviewed 2026-12-02
+
+- The 1.6.16.0 support report exported at `2026-11-26T23:35:40Z`
+  (SHA-256 `817ff64e4e2995b60a9a64f11f445e9dd0d7e55b59bae1fac12b3c194e5e8d08`)
+  enumerates `WIN 68 HE PRO` (`1CA2:1901`). The RM backend matches exactly one
+  HID collection (`FFA0:0001`, 65-byte input and output reports).
+- The selected collection fails at `exclusive_open` with Win32 error 32
+  (`ERROR_SHARING_VIOLATION`). The report has zero analog updates and does not
+  identify the conflicting handle or verify the board ID or key travel.
+- The current RM backend opens metadata with sharing enabled, then requires
+  exclusive read/write for commands and replies because the protocol lacks
+  transaction IDs. The WIN68 HE Standard (`2E3C:C365`, W669) uses a separate
+  backend. Keep the PRO/MAX status Experimental pending a successful test.
+
+## WIN 68 HE PRO boot mode report, 2026-12-12
+
+The reported bootloader V1.0.1, 1CA2:1901 and XS105_SI2828C are consistent
+with the PRO package. Confirm the full model on the physical label first.
+The [PRO manifest](https://hubapi.aulacn.com/user/EXE/getFile/WIN%2068%20HE%20PRO)
+and [MAX manifest](https://hubapi.aulacn.com/user/EXE/getFile/WIN%2068%20HE%20MAX)
+list different V1.1.4 payloads despite the shared prefix, VID/PID and board
+ID. Do not select by these fields alone.
+
+The manifest CDN timed out. The [AULA PRO updater](https://app.aulacn.com/commonAssets/XS105_SI2828C_WIN%2068%20HE%20PRO_App_v1.1.4_20260204a%281%29.exe)
+from the original AULA host matched the previously unpacked installer
+byte for byte (15,903,232 bytes, SHA-256
+`f2d984fe76239abff2a7ce5ce040df8a1beaa2db6f9fe6dd5c9ab7fe4ce41652`,
+Authenticode NotSigned). Device_nch1G7 in config.ini maps VID 7330, PID 6401
+and board 100800769 to the PRO 1.1.4 image listed above. The generic section
+mentions 1.1.2, which is absent. The device-specific entry and actual payload
+agree. Detection in this boot state and recovery remain unverified. Do not
+force the update or bypass a mismatch. No hardware access, updater execution,
+redistribution or HallJoy compatibility change for AULA.

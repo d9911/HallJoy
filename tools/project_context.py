@@ -28,7 +28,8 @@ TOPICS = {
               "tools/build_release.ps1", "tools/run_native_backend_checks.py"],
     "layouts": ["docs/current/LAYOUT_PIPELINE.md", "tools/layout_pipeline.py",
                 "tools/layout_catalog.json", CODE + "keyboard_layout.cpp"],
-    "support": ["docs/development/SUPPORT_STATUS_SYNC.md",
+    "support": ["docs/development/SUPPORT_PROMOTION_TOOL.md", "tools/support_promotion.py",
+                "tools/read_support_sheet.js", "docs/development/SUPPORT_STATUS_SYNC.md",
                 "docs/development/KEYBOARD_SHEET_RULES.md",
                 "docs/development/supported_layouts.json", "tools/support_notice_catalog.py",
                 "tools/check_supported_layouts.py"],
@@ -48,6 +49,7 @@ TOPICS = {
                 "tools/check_publication_inputs.py"],
 }
 VERSION = CODE + "version.h"
+APP_VERSION = "src/HallJoyApp/VERSION"
 EXE = "build/bin/Release/x64/HallJoy.exe"
 BUDGETS = {"docs/current/OWNER_CONTEXT.md": 20 * 1024, "docs/README.md": 8 * 1024}
 LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\n]+)\)")
@@ -68,9 +70,11 @@ def search(root: Path, term: str, limit: int = 20):
     if not term.strip():
         return []
     result = []
-    paths = sorted((root / "docs/current").glob("*.md"))
-    paths += [root / ARCHIVES[0]]
-    for path in paths:
+    paths = [root / "docs/README.md"]
+    paths += [root / p for group in TOPICS.values() for p in group if p.endswith(".md")]
+    paths += sorted((root / "docs/current").glob("*.md"))
+    paths.append(root / ARCHIVES[0])
+    for path in dict.fromkeys(paths):
         if not path.is_file():
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
@@ -85,7 +89,7 @@ def search(root: Path, term: str, limit: int = 20):
 def context(root: Path, topic: str | None = None, hash_exe: bool = False):
     root = root.resolve()
     errors = []
-    paths = list(dict.fromkeys((*CORE, *ARCHIVES, VERSION,
+    paths = list(dict.fromkeys((*CORE, *ARCHIVES, VERSION, APP_VERSION,
                               *(p for group in TOPICS.values() for p in group))))
     for relative in paths:
         if not (root / relative).is_file():
@@ -111,6 +115,11 @@ def context(root: Path, topic: str | None = None, hash_exe: bool = False):
         version = match.group(1) if match else None
         if version is None:
             errors.append("Source version is not readable")
+    app_version_file = root / APP_VERSION
+    if app_version_file.is_file():
+        app_version = app_version_file.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", app_version) or app_version != version:
+            errors.append("Shared Rust application version differs from version.h")
     state_file = root / ".local/release-state.json"
     state = None
     if state_file.is_file():

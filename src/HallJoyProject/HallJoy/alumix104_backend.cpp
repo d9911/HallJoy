@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -475,7 +476,7 @@ unsigned BindingActionMask(std::uint16_t hid, int pad) {
             mask |= 1u << (axis + 4);
     }
     for (unsigned trigger = 0; trigger < 2; ++trigger)
-        if (Bindings_GetTriggerForPad(pad, static_cast<Trigger>(trigger)) == hid)
+        if (Bindings_TriggerHasHidForPad(pad, static_cast<Trigger>(trigger), hid))
             mask |= 1u << (trigger + 8);
     for (unsigned button = 0; button < 15; ++button)
         if (Bindings_ButtonHasHidForPad(pad, static_cast<GameButton>(button), hid))
@@ -1039,17 +1040,18 @@ void Notify() {
 bool Present() { return g_present.load(); }
 bool Connected() { return g_connected.load(); }
 bool Owns(std::uint16_t hid) { return Connected() && g_depth.Owns(hid); }
-std::uint16_t Get(std::uint16_t hid) {
+float GetDepth(std::uint16_t hid) {
     if (!Owns(hid)) return 0;
     ++g_consumed;
-    const auto sample = g_depth.Read(hid, GetTickCount64(), 1000);
-    if (sample.milli) ++g_consumedPositive;
+    const auto sample = g_depth.ReadDepth(hid, GetTickCount64(), 1000);
+    if (sample.value) ++g_consumedPositive;
     if (hid < g_consumerByHid.size()) {
         ++g_consumerByHid[hid];
-        g_consumerMilliByHid[hid].store(sample.milli, std::memory_order_relaxed);
+        g_consumerMilliByHid[hid].store(static_cast<std::uint16_t>(sample.value * 1000.0f + 0.5f), std::memory_order_relaxed);
     }
-    return sample.milli;
+    return sample.value;
 }
+std::uint16_t Get(std::uint16_t hid) { return static_cast<std::uint16_t>(GetDepth(hid)*1000.0f+0.5f); }
 void Telemetry(NativeAnalogBackendTelemetry* out) {
     if (!out) return;
     *out = {};
@@ -1066,7 +1068,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out) {
     const auto last = g_lastSample.load(), now = GetTickCount64();
     out->lastUpdateAgeMs = last && now >= last
         ? static_cast<std::uint32_t>((std::min)(std::uint64_t(0xffffffff), now - last)) : 0;
-    wcscpy_s(out->status, L"Alumix 104: read-only batch probe; gamepad source unconfirmed");
+    wcscpy_s(out->status, UiText(L"Alumix 104: read-only batch probe; gamepad source unconfirmed"));
     wcscpy_s(out->deviceName, L"Alumix 104 Yotei Magnetic");
 }
 }
@@ -1081,7 +1083,7 @@ const NativeAnalogBackendDescriptor& Alumix104_GetNativeBackendDescriptor() {
             NativeAnalogBackendFlag_ReversibleControlProbe |
             NativeAnalogBackendFlag_RequiresRawInput,
         nullptr, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get,
-        &Telemetry};
+        &Telemetry, nullptr, +[](halljoy::observation::Sink sink) { g_depth.Observations(sink); }, nullptr, &GetDepth};
     return descriptor;
 }
 

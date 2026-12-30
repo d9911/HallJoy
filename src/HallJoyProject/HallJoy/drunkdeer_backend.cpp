@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
+#include "analog_depth_rust.h"
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -137,7 +139,8 @@ HANDLE g_activeHandle = INVALID_HANDLE_VALUE;
 drunkdeer::Payload g_payloadSnapshot{};
 std::uint64_t g_payloadSnapshotGeneration = 0;
 std::uint64_t g_payloadSnapshotMs = 0;
-std::array<std::atomic<std::uint16_t>, halljoy::keycode::kCount> g_milli{};
+halljoy::observation::Source g_observation;
+std::array<std::atomic<float>, halljoy::keycode::kCount> g_depth{};
 std::array<std::atomic<std::uint8_t>, halljoy::keycode::kCount> g_owned{};
 std::atomic<std::uint16_t> g_productId{ 0 };
 std::atomic<std::uint16_t> g_usagePage{ 0 }, g_usage{ 0 };
@@ -624,8 +627,9 @@ bool EnsureClaim(const Candidate& candidate, Proof* proof)
 
 bool NeutralizeValues()
 {
+    g_observation.Clear();
     bool changed = false;
-    for (auto& value : g_milli)
+    for (auto& value : g_depth)
         if (value.exchange(0, std::memory_order_relaxed)) changed = true;
     g_active.store(0, std::memory_order_relaxed);
     if (changed) RealtimeLoop_NotifyInputChanged();
@@ -731,12 +735,13 @@ void ProcessMatrix(const drunkdeer::Matrix& matrix,
             FinishPress(position, code, diagnostic, false, nowMs);
         }
 
-        if (code && code < g_milli.size())
+        if (code && code < g_depth.size())
         {
-            const auto milli = drunkdeer::ToMilli(raw);
-            const auto oldMilli = g_milli[code].exchange(milli,
+            const auto depth = halljoy_depth_ratio(raw, drunkdeer::kNominalTravelMaximum);
+            const auto oldDepth = g_depth[code].exchange(depth,
                 std::memory_order_relaxed);
-            if (oldMilli != milli) changedForRealtime = true;
+            g_observation.PublishDepth(code,code,depth,oldDepth);
+            if (oldDepth != depth) changedForRealtime = true;
         }
         previous[position] = raw;
     }
@@ -1254,7 +1259,7 @@ bool Owns(std::uint16_t hid)
 }
 std::uint16_t Get(std::uint16_t hid)
 {
-    return Owns(hid) ? g_milli[hid].load(std::memory_order_relaxed) : 0;
+    return Owns(hid) ? static_cast<std::uint16_t>(g_depth[hid].load(std::memory_order_relaxed) * 1000.0f + 0.5f) : 0;
 }
 
 void Telemetry(NativeAnalogBackendTelemetry* out)
@@ -1284,7 +1289,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out)
         ? static_cast<std::uint32_t>(std::min<std::uint64_t>(now - last,
             0xffffffffull)) : 0;
     _snwprintf_s(out->status, _countof(out->status), _TRUNCATE,
-        L"DrunkDeer native diagnostic, PID %04X, raw 6x21, full static map incl Fn/Menu",
+        UiText(L"DrunkDeer native diagnostic, PID %04X, raw 6x21, full static map incl Fn/Menu"),
         g_productId.load());
 }
 
@@ -1374,7 +1379,8 @@ const NativeAnalogBackendDescriptor& DrunkDeer_GetNativeBackendDescriptor()
         &Owns,
         &Get,
         &Telemetry,
-    };
+     nullptr, +[](halljoy::observation::Sink sink) { g_observation.VisitDepth(sink,&Owns,+[](std::uint16_t hid) { return g_depth[hid].load(std::memory_order_relaxed); }); },
+        nullptr, +[](std::uint16_t hid) { return Owns(hid) ? g_depth[hid].load(std::memory_order_relaxed) : 0.0f; }};
     return descriptor;
 }
 

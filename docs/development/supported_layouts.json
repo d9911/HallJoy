@@ -18,6 +18,42 @@
    "shownAs": "AK820 MAX HE"
   },
   {
+   "brand": "Akko",
+   "model": "5075 V3 HE",
+   "presets": [
+    "Akko 5075 V3 HE ANSI"
+   ]
+  },
+  {
+   "brand": "Akko",
+   "model": "5075 V5 HE-B",
+   "presets": [
+    "Akko 5075 V5 HE ANSI"
+   ],
+   "shownAs": "5075 V5 HE"
+  },
+  {
+   "brand": "Akko",
+   "model": "5075 V5 TMR",
+   "presets": [
+    "Akko 5075 V5 TMR ANSI"
+   ]
+  },
+  {
+   "brand": "Akko",
+   "model": "MOD68 HE",
+   "presets": [
+    "Akko MOD68 HE ANSI"
+   ]
+  },
+  {
+   "brand": "Akko",
+   "model": "TAC75 HE",
+   "presets": [
+    "Akko TAC75 HE ANSI"
+   ]
+  },
+  {
    "brand": "ATK",
    "model": "Hex80",
    "presets": [
@@ -25,10 +61,31 @@
    ]
   },
   {
+   "brand": "ATK",
+   "model": "RS6 V2",
+   "presets": [
+    "ATK RS6 + RS6 Ultra + RS6 Air ANSI"
+   ]
+  },
+  {
+   "brand": "ATK",
+   "model": "RS8 Air",
+   "presets": [
+    "ATK RS8 Air ANSI"
+   ]
+  },
+  {
    "brand": "ATTACK SHARK",
    "model": "R85 HE",
    "presets": [
     "ATTACK SHARK R85 HE + R85 Ultra ANSI"
+   ]
+  },
+  {
+   "brand": "ATTACK SHARK",
+   "model": "R98 HE",
+   "presets": [
+    "ATTACK SHARK R98 GT + R98 HE + R98 Pro + R98 Ultra ANSI"
    ]
   },
   {
@@ -50,6 +107,13 @@
    "model": "AG75",
    "presets": [
     "Aula AG75 ANSI"
+   ]
+  },
+  {
+   "brand": "AULA",
+   "model": "HERO84 HE",
+   "presets": [
+    "Aula HERO84 HE ANSI"
    ]
   },
   {
@@ -103,12 +167,34 @@
    ]
   },
   {
+   "brand": "CHERRY XTRFY",
+   "model": "MX 8.2 Pro TMR Wireless",
+   "presets": [
+    "CHERRY MX 8.2 Pro TMR Wireless ANSI",
+    "CHERRY MX 8.2 Pro TMR Wireless ISO-DE"
+   ]
+  },
+  {
    "brand": "Corsair",
    "model": "K70 PRO TKL",
    "presets": [
     "Corsair K70 PRO TKL ANSI",
     "Corsair K70 PRO TKL ISO",
     "Corsair K70 PRO TKL JIS"
+   ]
+  },
+  {
+   "brand": "CritHit",
+   "model": "C-LAVA 81 PRO",
+   "presets": [
+    "CritHit C-LAVA 81 PRO ANSI"
+   ]
+  },
+  {
+   "brand": "Dark Project",
+   "model": "ALU87B Gamma",
+   "presets": [
+    "Dark Project ALU87B Gamma ANSI"
    ]
   },
   {
@@ -149,6 +235,13 @@
    ]
   },
   {
+   "brand": "E-YOOSO",
+   "model": "HZ-94",
+   "presets": [
+    "E-YOOSO HZ-94 ANSI"
+   ]
+  },
+  {
    "brand": "EPOMAKER",
    "model": "HE108",
    "presets": [
@@ -170,10 +263,39 @@
    ]
   },
   {
+   "brand": "EPOMAKER",
+   "model": "Magcore 87",
+   "presets": [
+    "EPOMAKER Magcore 87 ANSI"
+   ]
+  },
+  {
    "brand": "Everglide",
    "model": "SU75 Pro",
    "presets": [
     "Everglide SU75 Pro ANSI"
+   ]
+  },
+  {
+   "brand": "FREEWOLF",
+   "model": "F68",
+   "presets": [
+    "FREEWOLF F68 ANSI"
+   ]
+  },
+  {
+   "brand": "GamaKay",
+   "model": "TK75 HE V2",
+   "presets": [
+    "GamaKay TK75 HE + TK75 HE V2 ANSI"
+   ]
+  },
+  {
+   "brand": "GamaKay",
+   "model": "TK75 TMR",
+   "presets": [
+    "GamaKay TK75 TMR ANSI",
+    "GamaKay TK75 TMR ISO"
    ]
   },
   {
@@ -184,10 +306,40 @@
    ]
   },
   {
+   "brand": "HATOR",
+   "model": "Skyfall 65 MAG Ultima 8K Wireless",
+   "presets": [
+    "HATOR Skyfall 65 MAG Ultima 8K Wireless ANSI",
+    "HATOR Skyfall 65 MAG Ultima 8K Wireless ISO"
+   ]
+  },
+  {
+   "brand": "HATOR",
+   "model": "Skyfall 80 MAG Ultra 8K",
+   "presets": [
+    "HATOR Skyfall 80 MAG Ultra 8K ANSI"
+   ]
+  },
+  {
    "brand": "IPI / QBZ",
    "model": "Aurora 75",
    "presets": [
     "IPI QBZ75 + Aurora 75 ANSI"
+   ]
+  },
+  {
+   "brand": "IPI / QBZ",
+   "model": "Cloud98",
+   "presets": [
+    "IPI Cloud98 ANSI"
+   ]
+  },
+  {
+   "brand": "IPI / QBZ",
+   "model": "Flash 75 PRO / Gemini Seven-Star",
+   "shownAs": "Flash 75 PRO",
+   "presets": [
+    "IPI Flash 75 PRO ANSI"
    ]
   },
   {
@@ -230,15 +382,6 @@
   },
   {
    "brand": "Keychron",
-   "model": "K3 HE",
-   "presets": [
-    "Keychron K3 HE ANSI",
-    "Keychron K3 HE ISO",
-    "Keychron K3 HE JIS"
-   ]
-  },
-  {
-   "brand": "Keychron",
    "model": "K4 HE",
    "presets": [
     "Keychron K4 HE ANSI - Imported",
@@ -273,15 +416,6 @@
   },
   {
    "brand": "Keychron",
-   "model": "Q1 HE 8K",
-   "presets": [
-    "Keychron Q1 HE 8K ANSI",
-    "Keychron Q1 HE 8K ISO",
-    "Keychron Q1 HE 8K JIS"
-   ]
-  },
-  {
-   "brand": "Keychron",
    "model": "Q12 HE",
    "presets": [
     "Keychron Q12 HE ANSI",
@@ -306,15 +440,6 @@
   },
   {
    "brand": "Keychron",
-   "model": "Q3 HE 8K",
-   "presets": [
-    "Keychron Q3 HE 8K ANSI",
-    "Keychron Q3 HE 8K ISO",
-    "Keychron Q3 HE 8K JIS"
-   ]
-  },
-  {
-   "brand": "Keychron",
    "model": "Q4 HE",
    "presets": [
     "Keychron Q4 HE ANSI"
@@ -331,13 +456,6 @@
   },
   {
    "brand": "Keychron",
-   "model": "Q5 HE 8K",
-   "presets": [
-    "Keychron Q5 HE 8K ANSI"
-   ]
-  },
-  {
-   "brand": "Keychron",
    "model": "Q6 HE",
    "presets": [
     "Keychron Q6 HE ANSI",
@@ -346,10 +464,10 @@
    ]
   },
   {
-   "brand": "Keychron",
-   "model": "Q6 HE 8K",
+   "brand": "LANGTU",
+   "model": "BOOM68-USB",
    "presets": [
-    "Keychron Q6 HE 8K ANSI"
+    "LANGTU BOOM68-USB ANSI"
    ]
   },
   {
@@ -396,6 +514,13 @@
    ]
   },
   {
+   "brand": "MADLIONS",
+   "model": "NANO68 Pro",
+   "presets": [
+    "MADLIONS NANO68 Pro ANSI"
+   ]
+  },
+  {
    "brand": "MCHOSE",
    "model": "Ace 60 Pro",
    "presets": [
@@ -405,11 +530,26 @@
   },
   {
    "brand": "MCHOSE",
+   "model": "Ace 68 Air (II revision)",
+   "presets": [
+    "MCHOSE Ace 68 ANSI"
+   ],
+   "shownAs": "Ace 68"
+  },
+  {
+   "brand": "MCHOSE",
    "model": "Ace 68 Air (III revision)",
    "presets": [
     "MCHOSE Ace 68 ANSI"
    ],
    "shownAs": "Ace 68"
+  },
+  {
+   "brand": "MCHOSE",
+   "model": "Ace 68 GT",
+   "presets": [
+    "MCHOSE Ace 68 GT ANSI"
+   ]
   },
   {
    "brand": "MCHOSE",
@@ -429,16 +569,39 @@
   },
   {
    "brand": "MonsGeek",
-   "model": "FUN60 Ultra TMR",
+   "model": "FUN60 Pro",
    "presets": [
-    "MonsGeek FUN60 Ultra TMR ANSI"
+    "MonsGeek FUN60 Pro ANSI"
    ]
   },
   {
-   "brand": "GamaKay",
-   "model": "TK75 HE V2",
+   "brand": "MonsGeek",
+   "model": "FUN60 Ultra",
    "presets": [
-    "GamaKay TK75 HE + TK75 HE V2 ANSI"
+    "MonsGeek FUN60 Ultra HE ANSI"
+   ],
+   "shownAs": "Ultra HE"
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "FUN60 Ultra TMR",
+   "presets": [
+    "MonsGeek FUN60 Ultra TMR ANSI"
+   ],
+   "shownAs": "Ultra TMR"
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "FUN68 HE",
+   "presets": [
+    "MonsGeek FUN68 HE ANSI"
+   ]
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "FUN87 HE",
+   "presets": [
+    "MonsGeek FUN87 HE ANSI"
    ]
   },
   {
@@ -454,6 +617,13 @@
    "model": "M2 V5 HE",
    "presets": [
     "MonsGeek M2 V5 HE ANSI"
+   ]
+  },
+  {
+   "brand": "MonsGeek",
+   "model": "MG75S HE",
+   "presets": [
+    "MonsGeek MG75S HE ANSI"
    ]
   },
   {
@@ -475,6 +645,13 @@
    "model": "Field75 HE",
    "presets": [
     "NuPhy Field75 HE ANSI"
+   ]
+  },
+  {
+   "brand": "Rampage",
+   "model": "ZENITH PRO",
+   "presets": [
+    "Rampage ZENITH PRO ANSI"
    ]
   },
   {
@@ -520,6 +697,22 @@
   },
   {
    "brand": "Redragon",
+   "model": "K556RGB-M",
+   "presets": [
+    "Redragon K556RGB-M ABNT2"
+   ]
+  },
+  {
+   "brand": "Redragon",
+   "model": "K617 HE",
+   "presets": [
+    "Redragon K617 HE ANSI",
+    "Redragon K617 HE ISO",
+    "Redragon K617 HE ABNT2"
+   ]
+  },
+  {
+   "brand": "Redragon",
    "model": "K673RGB-M",
    "presets": [
     "Redragon K673WB-RGB-M ANSI",
@@ -548,6 +741,14 @@
    "shownAs": "K552-M"
   },
   {
+   "brand": "Redragon",
+   "model": "Otiim Magnetic K729RGB-M",
+   "presets": [
+    "Redragon Otiim Magnetic K729RGB-M ANSI",
+    "Redragon Otiim Magnetic K729RGB-M ABNT2"
+   ]
+  },
+  {
    "brand": "Royal Kludge",
    "model": "RK68 HE",
    "presets": [
@@ -567,6 +768,13 @@
    "model": "Apex Pro",
    "presets": [
     "SteelSeries Apex Pro ANSI"
+   ]
+  },
+  {
+   "brand": "URX",
+   "model": "Core 75HE",
+   "presets": [
+    "URX Core 75HE ANSI"
    ]
   },
   {

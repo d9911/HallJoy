@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "ui_language.h"
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -389,7 +390,7 @@ void Telemetry(NativeAnalogBackendTelemetry* out)
     if (out->averageIntervalUs != 0) out->updateHz10 =
         static_cast<std::uint32_t>(10000000ull / out->averageIntervalUs);
     _snwprintf_s(out->status, _countof(out->status), _TRUNCATE,
-        L"ROG Azoth 96 HE diagnostic: travel events=%llu; no gameplay ownership",
+        UiText(L"ROG Azoth 96 HE diagnostic: travel events=%llu; no gameplay ownership"),
         static_cast<unsigned long long>(out->successfulUpdates));
 }
 }
@@ -401,6 +402,7 @@ const NativeAnalogBackendDescriptor& RogAzoth96HeDiagnostic_GetNativeBackendDesc
         "rog-azoth96he-diagnostic", L"ROG Azoth 96 HE diagnostic (no input ownership)",
         NativeAnalogProtocol::RogAzoth96HeDiagnostic, NativeAnalogStartPhase::BeforeUap,
         NativeAnalogBackendFlag_StreamTransport,
-        &Prepare, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get, &Telemetry};
+        &Prepare, &Start, &Stop, &Notify, &Present, &Connected, &Owns, &Get, &Telemetry, nullptr, nullptr, nullptr,
+        +[](std::uint16_t) { return 0.0f; }};
     return descriptor;
 }

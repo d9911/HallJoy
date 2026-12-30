@@ -1,6 +1,9 @@
 #include "mad68pr_protocol.h"
 
 #include <algorithm>
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_madlions.h"
+#endif
 
 namespace mad68pr
 {
@@ -67,6 +70,9 @@ bool AnalogTransitionMatchesDigital(
     std::uint16_t rawAtEvent,
     std::uint16_t currentRaw) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    return halljoy_mad68pr_edge_matches(expectedDown ? 1u : 0u, threshold, rawAtEvent, currentRaw) != 0;
+#else
     const std::uint16_t pressFloor = std::max<std::uint16_t>(16, threshold / 4);
     const std::uint16_t releaseCeiling = std::max<std::uint16_t>(32, threshold / 2);
     if (expectedDown)
@@ -77,6 +83,7 @@ bool AnalogTransitionMatchesDigital(
     }
     return currentRaw <= releaseCeiling ||
         static_cast<unsigned>(currentRaw) + 8u <= rawAtEvent;
+#endif
 }
 
 bool IsPostSweepAnalogProof(
@@ -84,6 +91,9 @@ bool IsPostSweepAnalogProof(
     std::uint16_t currentRaw,
     std::uint16_t threshold) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    return halljoy_mad68pr_post_sweep(previousRaw, currentRaw, threshold) != 0;
+#else
     if (threshold == 0 || threshold > kAnalogFullScale ||
         previousRaw > kAnalogFullScale || currentRaw > kAnalogFullScale)
         return false;
@@ -96,6 +106,7 @@ bool IsPostSweepAnalogProof(
     const bool pressedAcrossThreshold = previousRaw < threshold && currentRaw >= threshold;
     const bool releasedAcrossThreshold = previousRaw >= threshold && currentRaw < threshold;
     return pressedAcrossThreshold || releasedAcrossThreshold;
+#endif
 }
 
 bool DecodeKeySample(const std::uint8_t* payload, std::size_t bytes, KeySample& out) noexcept
@@ -105,9 +116,14 @@ bool DecodeKeySample(const std::uint8_t* payload, std::size_t bytes, KeySample& 
     const int keyIndex = KeyIndexFromDescriptor(payload + 1);
     if (keyIndex < 0) return false;
 
+#if defined(HALLJOY_RUST_MAPPING)
+    std::array<std::uint16_t, 5> decoded{};
+    if (!halljoy_mad68pr_depth(payload, decoded.data())) return false;
+#else
     const std::uint16_t raw = static_cast<std::uint16_t>(
         (static_cast<std::uint16_t>(payload[4]) << 8) | payload[5]);
     if (raw > kAnalogFullScale) return false;
+#endif
 
     const auto& descriptor = kKeyDescriptors[static_cast<std::size_t>(keyIndex)];
     out = {};
@@ -115,6 +131,13 @@ bool DecodeKeySample(const std::uint8_t* payload, std::size_t bytes, KeySample& 
     out.scannerSlot = descriptor.scannerSlot;
     out.internalId = descriptor.internalId;
     out.hid = descriptor.hid;
+#if defined(HALLJOY_RUST_MAPPING)
+    out.raw = decoded[0];
+    out.milli = decoded[1];
+    out.state = static_cast<std::uint8_t>(decoded[2]);
+    out.threshold = decoded[3];
+    out.baseline = decoded[4];
+#else
     out.raw = raw;
     out.milli = static_cast<std::uint16_t>(
         (static_cast<std::uint32_t>(raw) * 1000u + kAnalogFullScale / 2u) /
@@ -124,6 +147,7 @@ bool DecodeKeySample(const std::uint8_t* payload, std::size_t bytes, KeySample& 
         (static_cast<std::uint16_t>(payload[14]) << 8) | payload[15]);
     out.baseline = static_cast<std::uint16_t>(
         (static_cast<std::uint16_t>(payload[18]) << 8) | payload[19]);
+#endif
     return true;
 }
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include "native_analog_backend.h"
 #include "native_backend_lifecycle_registry.h"
@@ -11,9 +12,15 @@ static constexpr std::size_t kNativeAnalogBackendMaxCount = kNativeAnalogCatalog
 
 struct NativeAnalogReadResult
 {
-    std::uint16_t milli = 0;
+    float depth = 0.0f;
     bool owned = false;
     bool connected = false;
+};
+
+struct NativeAnalogMilliResult {
+    std::uint16_t milli;
+    bool owned;
+    bool connected;
 };
 
 using NativeAnalogBackendLifecycleSnapshot =
@@ -44,6 +51,9 @@ struct NativeAnalogPhaseStartResult
 bool NativeAnalogBackends_CatalogIsValid();
 bool NativeAnalogBackends_Reset();
 bool NativeAnalogBackends_PrepareRouting();
+void NativeAnalogBackends_ReprobeBeforeUapRestart(std::span<const std::string> presentHidPaths);
+std::unique_lock<std::mutex> NativeAnalogBackends_LockDiscoveryForFallback();
+void NativeAnalogBackends_RequestDiscovery();
 NativeAnalogPhaseStartResult NativeAnalogBackends_StartPhase(NativeAnalogStartPhase phase);
 bool NativeAnalogBackends_StopPhase(NativeAnalogStartPhase phase);
 bool NativeAnalogBackends_StopAll();
@@ -51,7 +61,12 @@ void NativeAnalogBackends_NotifyDeviceChange();
 
 bool NativeAnalogBackends_AnyProtocolDevicePresent();
 bool NativeAnalogBackends_AnyConnected();
-NativeAnalogReadResult NativeAnalogBackends_ReadMilli(std::uint16_t hidUsage);
+void NativeAnalogBackends_VisitObservations(halljoy::observation::Sink sink);
+NativeAnalogReadResult NativeAnalogBackends_ReadDepth(std::uint16_t hidUsage);
+inline NativeAnalogMilliResult NativeAnalogBackends_ReadMilli(std::uint16_t hidUsage) {
+    const auto sample = NativeAnalogBackends_ReadDepth(hidUsage);
+    return {static_cast<std::uint16_t>(sample.depth * 1000.0f + 0.5f), sample.owned, sample.connected};
+}
 
 // Reads one backend's source-preserving common V2 snapshot.  The caller picks
 // the backend deliberately; this function never applies the legacy early-max

@@ -7,11 +7,11 @@ assert layout.index('const int actionIds[]') < layout.index('bool compactTop') <
 assert 'L"Copy URL"' not in layout
 assert 'const int actionIds[] = { OVERLAY_ID_TOGGLE, OVERLAY_ID_OPEN };' in layout
 assert 'L"Open overlay"' in layout
-assert 'actionX + btnW > x + w' in layout
+assert 'lastAction = actions.Place(actionWidth)' in layout and 'halljoy_overlay_actions(' in layout
 assert 'i != 1 || running' in layout
 assert 'OverlayCustom_BuildUrl(st)' in layout
 assert 'OverlayServer_GetLastError()' in layout
-assert 'DT_CALCRECT | DT_WORDBREAK' in layout
+assert 'text.WrappedHeight(serverError, w)' in layout and 'text.WrappedHeight(UiText(addressHint), w)' in layout
 assert 'L"Server status"' not in layout
 # Exercise the exact wrapping geometry at supported logical widths and DPIs.
 for scale in (1, 1.25, 1.5, 2):
@@ -38,13 +38,17 @@ for scale in (1, 1.25, 1.5, 2):
         for a,b,c,d in rectangles:
             assert c <= address[0] or d <= address[1]
 assert 'x + w - actionX < addressMinWidth' in layout
-assert 'RECT{ actionX, y, x + w, y + S(hWnd, 32) }' in layout
+assert 'RECT{ actionX, y, x + w, y + addressHeight }' in layout and 'w < addressTextWidth ? 52 : 32' in layout
 assert 'OverlayCustomKind::CopyAddress' in layout
 assert 'L"Click to copy"' in source
 assert 'IDC_HAND' in source
 copy = source.split('case 10: // Address field', 1)[1].split('case OVERLAY_ID_DIRECTION:', 1)[0]
 assert 'OverlayPage_SetClipboardText' in copy
-assert 'L"Copied!" : L"Copy failed"' in copy
+assert 'OverlayCopyState::Copied : OverlayCopyState::Failed' in copy
+caption = source.split('static const wchar_t* OverlayCopyCaption(', 1)[1].split('struct OverlayCustomState', 1)[0]
+catalog = (root / 'HallJoy/ui_translations.inc').read_text(encoding='utf-8-sig')
+for label in ('Click to copy', 'Copied', 'Copy failed'):
+    assert f'UiText(L"{label}")' in caption and f'{{L"{label}",' in catalog
 assert 'return;' in copy and 'OverlayCustom_RequestSave' not in copy
 assert 'KillTimer(hWnd, OVERLAY_ID_COPY)' in source
 print('OVERLAY_TOOLBAR_STATIC_AUDIT=PASS')

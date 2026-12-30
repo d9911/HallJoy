@@ -1,4 +1,7 @@
 #include "aula_w669_protocol.h"
+#if defined(HALLJOY_RUST_MAPPING)
+#include "halljoy_aula.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -16,6 +19,19 @@ Report Base(std::uint8_t command) noexcept
     return report;
 }
 
+Report BuildAnalogControl(std::uint8_t subcommand, bool win68) noexcept
+{
+#if defined(HALLJOY_RUST_MAPPING)
+    Report report{};
+    halljoy_w669_analog_control(subcommand, win68, report.data());
+#else
+    auto report = Base(kAnalogCommand);
+    report[5] = win68 ? 0x18 : 0;
+    report[6] = subcommand;
+#endif
+    return report;
+}
+
 bool IsResponse(const std::uint8_t* report, std::size_t bytes,
     std::uint8_t command) noexcept
 {
@@ -29,11 +45,9 @@ Report BuildDeviceInfoRequest() noexcept
     return Base(kDeviceInfoCommand);
 }
 
-Report BuildTravelInfoRequest() noexcept
+Report BuildTravelInfoRequest(bool win68) noexcept
 {
-    auto report = Base(kAnalogCommand);
-    report[6] = 0x04;
-    return report;
+    return BuildAnalogControl(0x04, win68);
 }
 
 Report BuildKeyMapRequest() noexcept
@@ -66,11 +80,9 @@ Report BuildPollRateQuery() noexcept
     return report;
 }
 
-Report BuildUnsubscribeRequest() noexcept
+Report BuildUnsubscribeRequest(bool win68) noexcept
 {
-    auto report = Base(kAnalogCommand);
-    report[6] = 0x03;
-    return report;
+    return BuildAnalogControl(0x03, win68);
 }
 
 PositionToHid Win60FactoryMap() noexcept
@@ -314,10 +326,17 @@ bool DecodeDeviceInfo(const std::uint8_t* r, std::size_t bytes,
     return field >= 4u && productBytes != 0u;
 }
 
-bool DecodeTravelInfo(const std::uint8_t* r, std::size_t bytes, TravelInfo* out) noexcept
+bool DecodeTravelInfo(const std::uint8_t* r, std::size_t bytes, TravelInfo* out,
+    bool win68) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    std::array<std::uint16_t, 3> info{};
+    if (!out || !r || bytes < kReportBytes || !halljoy_w669_travel_info(r, win68, info.data())) return false;
+    *out = {info[0], static_cast<std::uint8_t>(info[1]), static_cast<std::uint8_t>(info[2])};
+    return true;
+#else
     if (!out || !IsResponse(r, bytes, kAnalogCommand) || r[6] != 0x04 ||
-        r[5] < 6 || r[7] == 0 || r[10] == 0)
+        (!win68 && r[5] < 6))
         return false;
     TravelInfo info{};
     info.maximum = static_cast<std::uint16_t>(r[7] | (std::uint16_t(r[10]) << 8));
@@ -326,6 +345,7 @@ bool DecodeTravelInfo(const std::uint8_t* r, std::size_t bytes, TravelInfo* out)
     if (info.maximum < 32 || info.maximum > 10000) return false;
     *out = info;
     return true;
+#endif
 }
 
 bool DecodeKeyMapFragment(const std::uint8_t* r, std::size_t bytes,
@@ -355,6 +375,12 @@ bool DecodeKeyMapFragment(const std::uint8_t* r, std::size_t bytes,
 
 bool DecodeLiveEvent(const std::uint8_t* r, std::size_t bytes, LiveEvent* out) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    std::array<std::uint16_t, 3> event{};
+    if (!out || !r || bytes < kReportBytes || !halljoy_matrix_21_event(r, true, event.data())) return false;
+    *out = {static_cast<std::uint8_t>(event[0]), static_cast<std::uint8_t>(event[1]), event[2], r[5]};
+    return true;
+#else
     if (!out || !IsResponse(r, bytes, kAnalogCommand) || r[6] != 0x01 ||
         r[5] < 3 || bytes < 11)
         return false;
@@ -366,11 +392,15 @@ bool DecodeLiveEvent(const std::uint8_t* r, std::size_t bytes, LiveEvent* out) n
     if (event.row >= kRows || event.column >= kColumns) return false;
     *out = event;
     return true;
+#endif
 }
 
 bool DecodeSnapshotPacket(const std::uint8_t* r, std::size_t bytes,
     std::array<std::uint16_t, kColumns>* rowValues) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    return rowValues && r && bytes >= kReportBytes && halljoy_w669_snapshot(r, rowValues->data());
+#else
     if (!rowValues || !IsResponse(r, bytes, kAnalogCommand) || r[6] != 0x0e ||
         r[5] != 0x30 || bytes < 51)
         return false;
@@ -378,6 +408,7 @@ bool DecodeSnapshotPacket(const std::uint8_t* r, std::size_t bytes,
         (*rowValues)[column] = static_cast<std::uint16_t>(
             (std::uint16_t(r[7 + column * 2u]) << 8) | r[8 + column * 2u]);
     return true;
+#endif
 }
 
 bool DecodePollRate(const std::uint8_t* r, std::size_t bytes,
@@ -410,9 +441,13 @@ std::uint16_t ReleaseFloor(const TravelInfo& travel) noexcept
 
 std::uint16_t ToMilli(std::uint16_t travel, std::uint16_t maximum) noexcept
 {
+#if defined(HALLJOY_RUST_MAPPING)
+    return halljoy_aula_depth_milli(travel, maximum);
+#else
     if (maximum == 0) return 0;
     return static_cast<std::uint16_t>(std::min<std::uint32_t>(1000u,
         (std::uint32_t(travel) * 1000u + maximum / 2u) / maximum));
+#endif
 }
 
 std::size_t MappedKeyCount(const PositionToHid& map) noexcept
