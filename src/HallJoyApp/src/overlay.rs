@@ -28,6 +28,9 @@ mod stream;
 mod accept;
 
 const HTML: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../HallJoyApp/catalog/input_overlay.html"));
+/// A client without a valid session keeps its slot at least this long. After that
+/// it makes room if all slots are taken, so that strangers cannot lock out OBS.
+const STRANGER_TIME: Duration = Duration::from_secs(1);
 const MAX_CLIENTS: usize = overlay_http::CLIENT_LIMIT;
 const IDLE_TIMEOUT: Duration = Duration::from_millis(overlay_http::CLIENT_IDLE_MS as u64);
 const IO_TIMEOUT: Duration = Duration::from_millis(100);
@@ -307,8 +310,28 @@ fn transient_accept(error: &io::Error) -> bool {
         | io::ErrorKind::ConnectionReset)
 }
 
+struct Client {
+    socket: TcpStream,
+    job: JoinHandle<()>,
+    /// Sent a request with the session cookie, like every page of this server.
+    known: Arc<AtomicBool>,
+    since: Instant,
+}
+
+/// Close the oldest client that never showed a session, and return its slot.
+fn evict(clients: &mut [Option<Client>]) -> Option<usize> {
+    let index = clients.iter().enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().map(|client| (i, client)))
+        .filter(|(_, client)| !client.known.load(Relaxed) && client.since.elapsed() >= STRANGER_TIME)
+        .min_by_key(|(_, client)| client.since)?.0;
+    let client = clients[index].take()?;
+    // This ends its read at once. A write ends within IO_TIMEOUT.
+    let _ = client.socket.shutdown(std::net::Shutdown::Both);
+    let _ = client.job.join();
+    Some(index)
+}
+
 fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
-    type Client = (TcpStream, JoinHandle<()>);
     let mut clients: [Option<Client>; MAX_CLIENTS] = std::array::from_fn(|_| None);
     let result = loop {
         if shared.stop.load(Relaxed) {
@@ -318,14 +341,16 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
             Ok((socket, _)) => {
                 let mut occupied = 0;
                 for (i, slot) in clients.iter_mut().enumerate() {
-                    if slot.as_ref().is_some_and(|(_, job)| job.is_finished()) {
-                        if let Some((_, job)) = slot.take() { let _ = job.join(); }
+                    if slot.as_ref().is_some_and(|client| client.job.is_finished()) {
+                        if let Some(client) = slot.take() { let _ = client.job.join(); }
                     }
                     if slot.is_some() { occupied |= 1 << i; }
                 }
-                let index = overlay_http::halljoy_overlay_slot_v1(occupied, shared.stop.load(Relaxed).into());
+                let stopping = shared.stop.load(Relaxed);
+                let mut index = overlay_http::halljoy_overlay_slot_v1(occupied, stopping.into()) as usize;
+                if index >= MAX_CLIENTS && !stopping { index = evict(&mut clients).unwrap_or(index); }
                 if accept::detach(&socket).is_err() { continue; }
-                let Some(slot) = clients.get_mut(index as usize) else {
+                let Some(slot) = clients.get_mut(index) else {
                     // Never wait on a saturated client in the accept loop.
                     // Make one best-effort write, then close without reading.
                     if !shared.stop.load(Relaxed) && socket.set_nonblocking(true).is_ok() {
@@ -337,15 +362,17 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
                 };
                 let Ok(control) = socket.try_clone() else { continue };
                 let state = Arc::clone(shared);
+                let known = Arc::new(AtomicBool::new(false));
+                let session = Arc::clone(&known);
                 if let Ok(job) = thread::Builder::new()
                     .name("halljoy-overlay-client".into())
                     .spawn(move || {
                         let mut socket = socket;
-                        let _ = serve_client(&mut socket, &state);
+                        let _ = serve_client(&mut socket, &state, &session);
                         let _ = socket.shutdown(std::net::Shutdown::Both);
                     })
                 {
-                    *slot = Some((control, job));
+                    *slot = Some(Client { socket: control, job, known, since: Instant::now() });
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -365,17 +392,17 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> io::Result<()> {
     shared.stop.store(true, Relaxed);
     shared.updates.advance();
     drop(listener);
-    for (socket, task) in clients.iter().flatten() {
-        task.thread().unpark();
-        let _ = socket.shutdown(std::net::Shutdown::Both);
+    for client in clients.iter().flatten() {
+        client.job.thread().unpark();
+        let _ = client.socket.shutdown(std::net::Shutdown::Both);
     }
-    for (_, client) in clients.into_iter().flatten() {
-        let _ = client.join();
+    for client in clients.into_iter().flatten() {
+        let _ = client.job.join();
     }
     result
 }
 
-fn serve_client(mut socket: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+fn serve_client(mut socket: &mut TcpStream, shared: &Shared, known: &AtomicBool) -> io::Result<()> {
     // Winsock can inherit FIONBIO from the listening socket. The dedicated
     // worker must sleep in read with a timeout, even on an idle keep-alive.
     socket.set_nonblocking(false)?;
@@ -393,6 +420,7 @@ fn serve_client(mut socket: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         match overlay_http::parse(&buffered) {
             Ok(request) => {
                 let used = request.frame_bytes;
+                if has_session(shared, &request) { known.store(true, Relaxed); }
                 if !respond(&mut socket, shared, &request, &mut header, &mut json, &mut missed)? {
                     return Ok(());
                 }
@@ -518,6 +546,10 @@ fn cursor(query: &[u8]) -> Option<(u64, u64)> {
     Some((number(revision)?, number(scene)?))
 }
 
+fn has_session(shared: &Shared, request: &Request<'_>) -> bool {
+    request.cookie.is_some_and(|cookie| overlay_http::session_cookie(cookie, shared.token.as_bytes()))
+}
+
 fn respond(
     socket: &mut TcpStream,
     shared: &Shared,
@@ -546,10 +578,7 @@ fn respond(
     if path != b"/state" && path != b"/live" && path != b"/stream" && path != b"/client_perf" {
         return Reply::error("404 Not Found", b"not found").send(socket, header, origin);
     }
-    if !request
-        .cookie
-        .is_some_and(|cookie| overlay_http::session_cookie(cookie, shared.token.as_bytes()))
-    {
+    if !has_session(shared, request) {
         return Reply::error("401 Unauthorized", b"session required").send(socket, header, origin);
     }
     if path == b"/stream" {
@@ -903,5 +932,49 @@ mod tests {
         server.stop().unwrap();
         drop(slow);
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    fn open(port: u16) -> BufReader<TcpStream> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        BufReader::new(stream)
+    }
+
+    fn session(port: u16) -> String {
+        let (headers, _) = request(&mut open(port), port, "/", None);
+        let cookie = headers.lines().find_map(|line| line.strip_prefix("Set-Cookie: ")).unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    fn two_keys() -> Layout {
+        let key = |label: &str, hid, x| crate::layouts::Key {
+            row: 1, packed_x: None, label: label.into(), hid, rect: [x, 46, 42, 40], notch: [0; 2],
+        };
+        Layout { disk: None, options: Default::default(), name: String::new(), label: String::new(),
+            brand: String::new(), keys: vec![key("W\"", 26, 0), key("D", 7, 50)] }
+    }
+
+    #[test]
+    fn strangers_make_room_and_known_clients_stay() {
+        let scene = Scene::new(Config::from_document(&ProfileDocument::default()).visual, &two_keys(),
+            &ProfileDocument::default()).unwrap();
+        let changes = Arc::new(OverlayUpdates::default());
+        changes.attach(Some([0.; halljoy_mapping::KEY_COUNT]));
+        let server = Server::start(0, scene, changes).unwrap();
+        let port = server.shared.port;
+        let cookie = session(port);
+        // One page of this server and enough silent connections to fill every slot.
+        let mut page = open(port);
+        assert!(request(&mut page, port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        let start = Instant::now();
+        let strangers: Vec<_> = (0..MAX_CLIENTS).map(|_| open(port)).collect();
+        thread::sleep(STRANGER_TIME + Duration::from_millis(200));
+        for _ in 0..3 {
+            assert!(request(&mut open(port), port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        }
+        assert!(request(&mut page, port, "/state", Some(&cookie)).0.starts_with("HTTP/1.1 200"));
+        assert!(start.elapsed() < IDLE_TIMEOUT, "the slots must not become free by themselves");
+        drop(strangers);
+        server.stop().unwrap();
     }
 }
