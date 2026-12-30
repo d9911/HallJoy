@@ -92,6 +92,8 @@
 - Для сборки, замены, диагностики и тестов разрешено закрыть HallJoy по AGENTS.md.
   Кандидат проверяется при открытом приложении. Скрипт заменяет точный EXE
   и возвращает открытое окно. Не создавать дубль и не скрывать обычный UI.
+- 2026-12-30. Linux и macOS, включая кросс-сборки, только по явной просьбе
+  или для релиза. В обычной работе только Windows.
 - Обычное изменение: `build_release.ps1 -RunNativeChecks`. Кеш включён.
   Не повторять PASS без относящегося изменения.
   `research_reference_checks.py --record` только при изменении pinned source.
@@ -114,7 +116,7 @@
 
 ## Текущий baseline и отложенные направления
 
-Публикация по локальной записи: [1.7.2](RELEASE_1.7.2_PUBLICATION_2026-12-28.md); latest проверять live. EXE/хеш: `project_context.py --hash-exe`; версия: `version.h`.
+Публикация по локальной записи: [1.7.3](RELEASE_1.7.3_PUBLICATION_2026-12-30.md); latest проверять live. EXE/хеш: `project_context.py --hash-exe`; версия: `version.h`.
 [CritHit C-LAVA 81 PRO](CRITHIT_C_LAVA_81_PRO_2026-12-16.md) USB 19F5:9054 Supported, подтверждена в игре.
 [Версии](../releases/README.md#versioning-and-roadmap) 1.7.x — клавиатуры и исправления. 1.8 — Linux. 1.9 — скорость и размер без потери функций.
 2026-12-25 [1.7.1](RELEASE_1.7.1_PUBLICATION_2026-12-25.md): published; EXE b7afaa8f.
@@ -216,3 +218,4 @@ ALU87B Gamma + HATOR Skyfall 80 MAG Ultra 8K ANSI USB Supported.
 Redragon USB [K556RGB-M](REDRAGON_K556RGB_M_2026-12-22.md) ABNT2 Supported, [K617 HE](REDRAGON_K617_HE_2026-12-22.md) ANSI/ISO/ABNT2 Supported.
 [Frame 83 Grim/Fable](DARK_PROJECT_FRAME83_2026-12-22.md) USB 1.19/1.21 red.
 2026-12-28 [1.7.2](RELEASE_1.7.2_PUBLICATION_2026-12-28.md): published; EXE d85518c8.
+2026-12-30 [1.7.3](RELEASE_1.7.3_PUBLICATION_2026-12-30.md): published; EXE e130ad55.

@@ -130,6 +130,15 @@ Kannada, Odia, Malayalam, Gurmukhi, Thai, Burmese and Ethiopic scripts. Run
 `installed_fonts_cover_every_translation` with `--ignored` on Linux with Noto fonts
 to check that every listed language can be drawn completely.
 
+## Tray options, 2026-12-30
+
+Keep the minimize and close options parallel. Each language should use
+the same verb and destination for both settings and distinguish the window
+action that triggers them. Both settings use the shared tray tooltip.
+Review of all 23 languages found a mismatch in Russian only. The Russian
+labels, tooltip and unavailable message now use the same name for the tray
+in both the Rust catalog and the original Windows reference.
+
 ## Translation boundaries
 
 The embedded catalog covers HallJoy's tabs, controls, editor feedback, support

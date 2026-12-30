@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import package_appimage as appimage
+import appimage_file as appimage
 import package_arch as arch_package
 import package_linux as package
 import rpm_file
@@ -123,7 +123,7 @@ class LinuxFormatTests(unittest.TestCase):
         output = self.root / "out"
         with patch.object(package.rpm_file, "archive", return_value=b"rpm"), \
                 patch.object(package.package_arch, "archive", return_value=b"arch"), \
-                patch.object(package.package_appimage, "archive", side_effect=ValueError("test")) as image:
+                patch.object(package.appimage_file, "archive", side_effect=ValueError("test")) as image:
             with self.assertRaisesRegex(ValueError, "test"):
                 package.package(self.binary, all_formats=output)
             self.assertFalse(output.exists())

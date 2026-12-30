@@ -10,11 +10,11 @@ import tarfile
 
 
 if __package__:
-    from . import linux_artifacts, package_appimage, package_arch, package_rpm, rpm_file
+    from . import appimage_file, linux_artifacts, package_arch, package_rpm, rpm_file
     from .rust_notices import for_package
     from .package_common import ROOT, bundled_guide, icon_png, project_version, publish
 else:
-    import linux_artifacts, package_appimage, package_arch, package_rpm, rpm_file
+    import appimage_file, linux_artifacts, package_arch, package_rpm, rpm_file
     from rust_notices import for_package
     from package_common import ROOT, bundled_guide, icon_png, project_version, publish
 
@@ -209,7 +209,7 @@ def package(binary, output=None, deb=None, notices=None, helper=None, rpm=None, 
         packages[pacman] = package_arch.archive(arch, project_version().removesuffix(".0"),
                                                 glibc_floor(files), install_tree(files))
     if appimage:
-        packages[appimage] = package_appimage.archive(arch, glibc_floor(files), files, install_tree(files))
+        packages[appimage] = appimage_file.archive(arch, glibc_floor(files), files, install_tree(files))
     if stamp:
         packages[stamp] = linux_artifacts.receipt(arch, binary, files, packages, before)
     # Finish all packaging and checks before replacing any output.
